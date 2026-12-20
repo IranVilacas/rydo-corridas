@@ -1,0 +1,8 @@
+node_modules/
+dist-web/
+dist/
+.test-dist/
+.expo/
+android/
+ios/
+.env

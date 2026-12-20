@@ -1,0 +1,1 @@
+{"compilerOptions":{"allowJs":true,"esModuleInterop":true,"forceConsistentCasingInFileNames":true,"jsx":"react-native","module":"ESNext","moduleResolution":"bundler","noEmit":true,"skipLibCheck":true,"strict":true,"target":"ES2022","types":["react","react-native"]},"exclude":["node_modules","tests",".test-dist"],"include":["App.tsx","src/**/*"]}

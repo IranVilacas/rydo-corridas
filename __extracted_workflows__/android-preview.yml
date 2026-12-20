@@ -1,0 +1,33 @@
+name: Android Preview
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release: { description: "Publicar prerelease com APK", type: boolean, default: true }
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npx expo prebuild --platform android --no-install
+      - name: Build APK preview
+        working-directory: android
+        run: ./gradlew assembleRelease
+      - name: Preparar APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk out/rydo.apk
+          sha256sum out/rydo.apk
+      - name: Publicar prerelease
+        if: ${{ inputs.publish_release }}
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          TAG="android-preview-v1.0.0-${{ github.run_number }}"
+          gh release create "$TAG" out/rydo.apk --prerelease --title "Rydo v1.0.0 (preview)" --notes "APK Android preview v1.0.0, assinatura de teste. Protótipo: corridas e pagamentos simulados. Não é publicação em loja."
