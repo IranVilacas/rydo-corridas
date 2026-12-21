@@ -10,7 +10,12 @@ Aplicativo original de corridas (estilo Uber/99, sem copiar marca ou assets de t
 - **Corrida em andamento**: foto/nome do motorista, modelo e placa do carro, status em tempo real (Indo até você → Chegou → Em viagem → Finalizada), cancelar, avaliação por estrelas e histórico salvo.
 - **Motorista**: botão Online/Offline, painel superior preto com ganhos do dia e total de corridas, card flutuante de solicitação pendente (valor, distância, origem, destino) com Aceitar (azul)/Recusar, controles "Cheguei ao local" → "Iniciar viagem" → "Finalizar corrida".
 - **Estado persistente** (AsyncStorage/LocalStorage): a corrida criada no Modo Passageiro aparece em tempo real no Modo Motorista no mesmo aparelho, e sobrevive ao fechar o app.
-- **Pagamento simulado**: Pix, cartão ou dinheiro (nenhuma cobrança real).
+- **Pagamento simulado**: seletor Pix (QR/copia-e-cola de demonstração), cartão salvo ou dinheiro antes de solicitar (nenhuma cobrança real).
+- **Segurança e confiança**: PIN de embarque de 4 dígitos gerado no aceite (passageiro mostra, motorista valida antes de iniciar), compartilhar corrida (resumo copiável com placa/motorista/destino) e botão SOS com modal de emergência (190/192) e registro de ocorrência.
+- **Chat interno** na corrida ativa entre passageiro e motorista, com mensagens rápidas, texto livre, badge de não lidas e alerta sonoro (Web Audio) — sem expor telefone. Bipe também ao tocar corrida nova.
+- **Carteira do motorista**: saldo disponível, pendente, comissão descontada, saque via Pix simulado com histórico; Admin mostra método de pagamento e status de repasse por corrida (com filtro).
+- **KYC do motorista**: cadastro com upload simulado de CNH, CRLV e selfie; Admin revisa os documentos e clica Aprovar / Solicitar ajuste / Bloquear.
+- **Cancelamento com aviso**: após o aceite, cancelar cobra taxa simbólica configurável no Admin (padrão R$ 5,00).
 - **Painel Administrativo (Modo Admin)**: sidebar preta no desktop e menu responsivo no mobile, no mesmo estado persistente. Dashboard com faturamento total, lucro da plataforma (comissão configurada), total de corridas (andamento/finalizadas/canceladas), motoristas online e gráfico de corridas/receita por categoria (Básico/Conforto/Moto).
 - **Tarifas dinâmicas**: no Admin dá para editar comissão (%), bandeirada, valor por km e por minuto de cada categoria — salva na hora e o preço do Modo Passageiro e o líquido do motorista recalculam automaticamente.
 - **Gestão**: tabela de motoristas (veículo, placa, avaliação, status Aprovado/Pendente/Bloqueado, ações Aprovar/Bloquear) e histórico geral de corridas com filtro por status, valor total, líquido do motorista e comissão do app. Registros de demonstração vêm marcados como exemplo.
@@ -19,15 +24,20 @@ Aplicativo original de corridas (estilo Uber/99, sem copiar marca ou assets de t
 
 - **Geolocalização real** do aparelho (expo-location), com permissão.
 - **Autenticação real via Supabase** (cadastro/login por e-mail e senha) quando o `.env` estiver preenchido.
-- **Banco de dados real**: `supabase/schema.sql` cria tabelas `profiles`, `drivers` e `rides`, com Row Level Security, Realtime para status da corrida/posição e bucket privado `driver-documents` para foto da CNH.
+- **Banco de dados real**: `supabase/schema.sql` cria `profiles`, `pricing_settings`, `drivers`, `rides`, `messages`, `withdrawals` e `sos_alerts`, com RLS completa, Realtime em corridas/mensagens/motoristas e bucket privado `driver-documents` para CNH/CRLV/selfie.
 - **Cadastro de motorista** no app (nome, CNH, categoria, veículo, placa, ano) gravando no Supabase com status `pending` para **aprovação manual**.
 - Cálculo de distância/preço/tempo por categoria.
 
 ### Para ativar o backend (passos do Iran)
 
-1. Criar projeto no Supabase (conta dele) e rodar `supabase/schema.sql` no SQL Editor.
-2. Copiar `.env.example` para `.env` com URL e chave **publicável/anon** do projeto (nunca `service_role`).
-3. Aprovar motoristas manualmente no painel (conferir CNH, veículo e antecedentes antes de mudar `status` para `approved`).
+Ordem de execução do SQL (tudo num arquivo só, já na ordem certa):
+
+1. Criar o projeto no Supabase (conta do Iran) e abrir **Dashboard > SQL Editor > New query**.
+2. Colar o conteúdo inteiro de `supabase/schema.sql` e clicar **Run**. O arquivo cria, nesta ordem: extensões → tabelas (`profiles`, `pricing_settings` com as tarifas iniciais, `drivers`, `rides`, `messages`, `withdrawals`, `sos_alerts`) → índices → função `public.is_admin()` (SECURITY DEFINER) → **RLS ativada nas 7 tabelas com todas as políticas** (perfil próprio sem mudar papel; tarifas leitura pública/escrita admin; motorista sem aprovar a si mesmo nem mudar saldo; corrida `searching` visível só para motorista aprovado e online; chat só para participantes; saques e SOS do próprio usuário, admin processa/resolve) → Realtime em `rides`/`messages`/`drivers` → bucket privado `driver-documents` com políticas de upload/leitura do próprio motorista (admin lê para revisar KYC).
+3. Copiar `.env.example` para `.env` e preencher `EXPO_PUBLIC_SUPABASE_URL` e `EXPO_PUBLIC_SUPABASE_ANON_KEY` com a URL e a chave **publicável/anon** (Project Settings > API). Nunca usar `service_role` no app.
+4. Criar seu usuário, promover a admin manualmente no SQL (`update public.profiles set role='admin' where id='<seu-uuid>';`) e aprovar motoristas no painel (conferir CNH/CRLV/selfie e antecedentes antes de `status='approved'`).
+
+Status/tarifas do app já estão alinhados ao schema: categorias `basico/conforto/moto` (bandeirada 4,50/6,50/3,00; km 1,80/2,40/1,10; min 0,25/0,35/0,15; comissão 15%/15%/12%; cancelamento R$ 5,00), status `searching/accepted/arrived/in_progress/completed/cancelled`, pagamento `pix/card/cash`, PIN de embarque, mensagens, saques e SOS. Pagamentos continuam **simulados** até existir gateway (Mercado Pago/Asaas/Stripe) com backend — os pontos de integração estão comentados no código (`src/rides.ts`, `App.tsx`).
 
 Sem o `.env`, o app roda em modo demonstração local (corridas simuladas), para testar a experiência.
 

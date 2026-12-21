@@ -1,41 +1,78 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Image, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
+  Image, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
 import {
-  Bike, Car, Check, Clock, CreditCard, History, MapPin, Navigation, Power, ShieldCheck, Star, User, X,
+  Banknote, Bike, Car, Check, Clock, Copy, CreditCard, FileCheck2, History, MapPin, MessageCircle,
+  Navigation, Power, QrCode, Share2, ShieldCheck, Siren, Star, User, Wallet as WalletIcon, X,
 } from 'lucide-react-native';
 import MapView, { LatLng } from './src/MapView';
 import {
-  PLACES, CATEGORIES, DEFAULT_PRICING, DRIVER, categoriesWithPricing, estimate, priceFor,
-  formatBRL, splitFare, Place, Category, PricingConfig,
+  PLACES, CATEGORIES, DEFAULT_PRICING, DRIVER, EMPTY_WALLET, PAYMENT_LABEL, QUICK_MESSAGES,
+  categoriesWithPricing, estimate, generatePin, pinMatches, priceFor, requestWithdrawal,
+  simulatedPixPayload, formatBRL, splitFare,
+  ChatMessage, PaymentMethod, PayoutStatus, Place, Category, PricingConfig, Wallet,
 } from './src/rides';
 import Admin, { AdminDriver, LedgerRide, SEED_DRIVERS, SEED_RIDES } from './src/Admin';
 import { supabase, supabaseConfigured } from './src/supabase';
 
 type Mode = 'passenger' | 'driver' | 'admin';
-type RideStatus = 'searching' | 'accepted' | 'arrived' | 'in_trip' | 'finished';
+// Status alinhados a rides.status no Supabase.
+type RideStatus = 'searching' | 'accepted' | 'arrived' | 'in_progress' | 'completed';
 type Ride = {
-  id: string; from: Place; to: Place; category: string; price: number;
+  id: string; from: Place; to: Place; category: string; categoryId: string; price: number;
   km: number; minutes: number; status: RideStatus; pay: string; createdAt: string;
+  paymentMethod: PaymentMethod; payoutStatus: PayoutStatus;
+  pin?: string; pinVerified?: boolean; // rides.boarding_pin
 };
 type HistoryItem = { id: string; from: string; to: string; category: string; price: number; rating: number; date: string };
+type SosIncident = { id: string; rideId?: string; by: Mode; at: string; note: string };
 type Persisted = {
   ride: Ride | null; history: HistoryItem[]; earnings: number; driverTrips: number; online: boolean;
   pricing?: PricingConfig; drivers?: AdminDriver[]; ledger?: LedgerRide[];
+  wallet?: Wallet; messages?: ChatMessage[]; incidents?: SosIncident[];
 };
 
-const PAYMENTS = ['Pix', 'Cartão •••• 4242', 'Dinheiro'];
+const SAVED_CARDS = ['Visa •••• 4242', 'Mastercard •••• 5555'];
+
+// Bipe suave via Web Audio (sem arquivo externo). No nativo, fica silencioso
+// até ligar expo-av/notificações push. INTEGRAÇÃO: Supabase Realtime em
+// rides/messages dispara este alerta quando o backend estiver conectado.
+function beep(times = 1) {
+  try {
+    const AC = (globalThis as any).AudioContext || (globalThis as any).webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    for (let i = 0; i < times; i++) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.22);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.22 + 0.18);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + i * 0.22);
+      osc.stop(ctx.currentTime + i * 0.22 + 0.2);
+    }
+  } catch { /* navegador bloqueou áudio sem interação */ }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    const nav = (globalThis as any).navigator;
+    if (nav?.clipboard?.writeText) { await nav.clipboard.writeText(text); return true; }
+  } catch { /* segue sem copiar */ }
+  return false;
+}
 const STORE_KEY = 'rydo-state-v2';
 const STATUS_LABEL: Record<RideStatus, string> = {
   searching: 'Procurando motorista...',
   accepted: 'Motorista a caminho — indo até você',
   arrived: 'Motorista chegou ao local de embarque',
-  in_trip: 'Em viagem',
-  finished: 'Corrida finalizada',
+  in_progress: 'Em viagem',
+  completed: 'Corrida finalizada',
 };
 
 export default function App() {
@@ -43,7 +80,11 @@ export default function App() {
   const [from, setFrom] = useState<Place>(PLACES[0]);
   const [to, setTo] = useState<Place>(PLACES[1]);
   const [cat, setCat] = useState<Category>(CATEGORIES[0]);
-  const [pay, setPay] = useState(PAYMENTS[0]);
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('pix');
+  const [savedCard, setSavedCard] = useState(SAVED_CARDS[0]);
+  const [wallet, setWallet] = useState<Wallet>(EMPTY_WALLET);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [incidents, setIncidents] = useState<SosIncident[]>([]);
   const [route, setRoute] = useState<LatLng[]>([]);
   const [routeInfo, setRouteInfo] = useState<{ km: number; minutes: number } | null>(null);
   const [ride, setRide] = useState<Ride | null>(null);
@@ -66,11 +107,45 @@ export default function App() {
       .then((v) => {
         if (v) {
           const p: Persisted = JSON.parse(v);
-          setRide(p.ride); setHistory(p.history || []);
+          // Migração de estados antigos (in_trip/finished -> in_progress/completed)
+          const migrateStatus = (st: string) =>
+            st === 'in_trip' ? 'in_progress' : st === 'finished' ? 'completed' : st;
+          if (p.ride) {
+            const r: any = p.ride;
+            setRide({
+              ...r, status: migrateStatus(r.status),
+              categoryId: r.categoryId || 'basico',
+              paymentMethod: r.paymentMethod || 'pix',
+              payoutStatus: r.payoutStatus || 'awaiting',
+              pin: r.pin || (r.status !== 'searching' ? generatePin() : undefined),
+            });
+          }
+          setHistory(p.history || []);
           setEarnings(p.earnings || 0); setDriverTrips(p.driverTrips || 0); setOnline(!!p.online);
-          if (p.pricing) setPricing(p.pricing);
-          if (p.drivers?.length) setDrivers(p.drivers);
-          if (p.ledger?.length) setLedger(p.ledger);
+          if (p.pricing) {
+            setPricing({
+              ...DEFAULT_PRICING, ...p.pricing,
+              cancellationFee: p.pricing.cancellationFee ?? DEFAULT_PRICING.cancellationFee,
+              categories: { ...DEFAULT_PRICING.categories, ...p.pricing.categories },
+            });
+          }
+          if (p.drivers?.length) {
+            setDrivers(p.drivers.map((d: any) => ({
+              ...d,
+              status: d.status === 'needs_review' || d.status === 'pending' || d.status === 'blocked' ? d.status : 'approved',
+              documents: d.documents || SEED_DRIVERS.find((s) => s.id === d.id)?.documents,
+            })));
+          }
+          if (p.ledger?.length) {
+            setLedger(p.ledger.map((r: any) => ({
+              ...r, status: migrateStatus(r.status),
+              paymentMethod: r.paymentMethod || 'pix',
+              payoutStatus: r.payoutStatus || (migrateStatus(r.status) === 'completed' ? 'pending' : 'awaiting'),
+            })));
+          }
+          setWallet(p.wallet || { ...EMPTY_WALLET, available: p.earnings || 0 });
+          setMessages(p.messages || []);
+          setIncidents(p.incidents || []);
         }
       })
       .catch(() => {})
@@ -79,9 +154,9 @@ export default function App() {
 
   useEffect(() => {
     if (!loaded) return;
-    const p: Persisted = { ride, history, earnings, driverTrips, online, pricing, drivers, ledger };
+    const p: Persisted = { ride, history, earnings, driverTrips, online, pricing, drivers, ledger, wallet, messages, incidents };
     AsyncStorage.setItem(STORE_KEY, JSON.stringify(p)).catch(() => {});
-  }, [loaded, ride, history, earnings, driverTrips, online, pricing, drivers, ledger]);
+  }, [loaded, ride, history, earnings, driverTrips, online, pricing, drivers, ledger, wallet, messages, incidents]);
 
   // ---- rota real via OSRM (grátis, sem chave); fallback estimativa ----
   const activeFrom = ride ? ride.from : from;
@@ -119,7 +194,7 @@ export default function App() {
   // ---- animação do carro no mapa conforme o status ----
   useEffect(() => {
     if (animRef.current) clearInterval(animRef.current);
-    if (!ride || ride.status === 'searching' || ride.status === 'finished' || route.length < 2) {
+    if (!ride || ride.status === 'searching' || ride.status === 'completed' || route.length < 2) {
       setCarPos(ride && ride.status !== 'searching' ? { lat: ride.from.lat, lng: ride.from.lng } : null);
       return;
     }
@@ -153,26 +228,92 @@ export default function App() {
   function requestRide() {
     const id = String(Date.now());
     const price = priceFor(km, activeCat, minutes);
+    const pay = payMethod === 'pix' ? 'Pix' : payMethod === 'card' ? `Cartão ${savedCard}` : 'Dinheiro';
+    // INTEGRAÇÃO FUTURA (gateway): aqui o backend criaria a cobrança Pix/
+    // cartão (Mercado Pago/Asaas/Stripe) e gravaria rides.payment_status.
+    // Hoje é tudo simulado — nenhuma cobrança real.
     setRide({
-      id, from, to, category: activeCat.name,
+      id, from, to, category: activeCat.name, categoryId: activeCat.id,
       price, km, minutes, status: 'searching', pay,
+      paymentMethod: payMethod, payoutStatus: 'awaiting',
       createdAt: new Date().toISOString(),
     });
     setLedger((l) => [{
       id, passenger: 'Você (passageiro)', driver: DRIVER.name,
       from: from.name, to: to.name, category: activeCat.name,
       price, km, minutes, status: 'searching', date: new Date().toLocaleString('pt-BR'),
+      paymentMethod: payMethod, payoutStatus: 'awaiting',
     }, ...l]);
     setStars(0);
+    beep(1);
   }
 
-  function setLedgerStatus(id: string, status: LedgerRide['status']) {
-    setLedger((l) => l.map((r) => (r.id === id ? { ...r, status } : r)));
+  function setLedgerStatus(id: string, status: LedgerRide['status'], extra?: Partial<LedgerRide>) {
+    setLedger((l) => l.map((r) => (r.id === id ? { ...r, status, ...extra } : r)));
   }
 
-  function cancelRide() {
-    if (ride) setLedgerStatus(ride.id, 'cancelled');
+  // Cancelamento: sem taxa enquanto procura; depois do aceite, taxa
+  // simbólica configurável no Admin (pricing.cancellationFee).
+  function cancelRide(withFee: boolean) {
+    if (!ride) return;
+    const fee = withFee ? (pricing.cancellationFee ?? 0) : 0;
+    setLedgerStatus(ride.id, 'cancelled', {
+      cancellationFee: fee || undefined,
+      payoutStatus: fee > 0 ? 'pending' : 'none',
+    });
+    if (fee > 0) {
+      const split = splitFare(fee, pricing, ride.categoryId);
+      setWallet((w) => ({
+        ...w,
+        available: Math.round((w.available + split.driverNet) * 100) / 100,
+        commissionTotal: Math.round((w.commissionTotal + split.commission) * 100) / 100,
+      }));
+      setEarnings((e) => Math.round((e + split.driverNet) * 100) / 100);
+    }
     setRide(null);
+  }
+
+  function sendMessage(fromMode: 'passenger' | 'driver', text: string) {
+    if (!ride || !text.trim()) return;
+    // INTEGRAÇÃO FUTURA: insert em public.messages + Realtime (schema.sql).
+    setMessages((m) => [...m, {
+      id: String(Date.now()), rideId: ride.id, from: fromMode,
+      text: text.trim(), at: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+      readByPassenger: fromMode === 'passenger', readByDriver: fromMode === 'driver',
+    }]);
+    beep(1);
+  }
+
+  function markChatRead(forMode: 'passenger' | 'driver') {
+    setMessages((m) => m.map((x) => x.rideId === ride?.id
+      ? { ...x, ...(forMode === 'passenger' ? { readByPassenger: true } : { readByDriver: true }) }
+      : x));
+  }
+
+  function registerSos(by: Mode) {
+    // INTEGRAÇÃO FUTURA: insert em public.sos_alerts com lat/lng do GPS.
+    setIncidents((list) => [{
+      id: String(Date.now()), rideId: ride?.id, by,
+      at: new Date().toLocaleString('pt-BR'),
+      note: ride ? `SOS na corrida ${ride.from.name} → ${ride.to.name} (${DRIVER.plate})` : 'SOS acionado sem corrida ativa',
+    }, ...list]);
+  }
+
+  function withdraw() {
+    const { wallet: next, withdrawal } = requestWithdrawal(wallet, new Date().toLocaleString('pt-BR'));
+    if (!withdrawal) return;
+    setWallet(next);
+    setLedger((l) => l.map((r) => r.payoutStatus === 'pending' ? { ...r, payoutStatus: 'paid' } : r));
+    if (ride) setRide({ ...ride, payoutStatus: ride.payoutStatus === 'pending' ? 'paid' : ride.payoutStatus });
+  }
+
+  function submitKyc(docs: { cnh: boolean; crlv: boolean; selfie: boolean }) {
+    // INTEGRAÇÃO FUTURA: upload real para o bucket privado driver-documents
+    // e update em public.drivers (cnh_url/crlv_url/selfie_url, status pending).
+    setDrivers((ds) => ds.map((d) => d.id === 'carlos'
+      ? { ...d, status: 'pending', online: false, documents: { ...docs, submittedAt: new Date().toLocaleString('pt-BR') } }
+      : d));
+    setOnline(false);
   }
 
   function setOnlineSync(v: boolean) {
@@ -182,16 +323,36 @@ export default function App() {
 
   function driverAction(action: 'accept' | 'decline' | 'arrived' | 'start' | 'finish') {
     if (!ride) return;
-    if (action === 'decline') { setLedgerStatus(ride.id, 'cancelled'); setRide(null); return; }
-    if (action === 'accept') { setRide({ ...ride, status: 'accepted' }); setLedgerStatus(ride.id, 'accepted'); }
+    if (action === 'decline') { setLedgerStatus(ride.id, 'cancelled', { payoutStatus: 'none' }); setRide(null); return; }
+    if (action === 'accept') {
+      setRide({ ...ride, status: 'accepted', pin: ride.pin || generatePin(), pinVerified: false });
+      setLedgerStatus(ride.id, 'accepted');
+      beep(2);
+    }
     if (action === 'arrived') { setRide({ ...ride, status: 'arrived' }); setLedgerStatus(ride.id, 'arrived'); }
-    if (action === 'start') { setRide({ ...ride, status: 'in_trip' }); setLedgerStatus(ride.id, 'in_trip'); }
+    if (action === 'start') {
+      if (!ride.pinVerified) return;
+      setRide({ ...ride, status: 'in_progress' }); setLedgerStatus(ride.id, 'in_progress');
+    }
     if (action === 'finish') {
-      setRide({ ...ride, status: 'finished' });
-      setLedgerStatus(ride.id, 'finished');
-      setEarnings((e) => Math.round((e + splitFare(ride.price, pricing).driverNet) * 100) / 100);
+      const payout: PayoutStatus = ride.paymentMethod === 'cash' ? 'cash' : 'pending';
+      setRide({ ...ride, status: 'completed', payoutStatus: payout });
+      setLedgerStatus(ride.id, 'completed', { payoutStatus: payout });
+      const split = splitFare(ride.price, pricing, ride.categoryId);
+      setEarnings((e) => Math.round((e + split.driverNet) * 100) / 100);
+      setWallet((w) => ({
+        ...w,
+        available: Math.round((w.available + split.driverNet) * 100) / 100,
+        commissionTotal: Math.round((w.commissionTotal + split.commission) * 100) / 100,
+      }));
       setDriverTrips((n) => n + 1);
     }
+  }
+
+  function verifyPin(typed: string): boolean {
+    if (!ride || !pinMatches(ride.pin, typed)) return false;
+    setRide({ ...ride, pinVerified: true });
+    return true;
   }
 
   function finishRating() {
@@ -243,17 +404,30 @@ export default function App() {
             <Passenger
               from={from} to={to} setFrom={setFrom} setTo={setTo}
               cat={activeCat} setCat={setCat} categories={categories} km={km} minutes={minutes}
-              pay={pay} setPay={setPay} ride={ride}
+              payMethod={payMethod} setPayMethod={setPayMethod}
+              savedCard={savedCard} setSavedCard={setSavedCard} ride={ride}
+              pricing={pricing}
               onRequest={requestRide} onCancel={cancelRide}
               stars={stars} setStars={setStars} onFinishRating={finishRating}
               history={history} onGps={useMyLocation} gpsMsg={gpsMsg}
               goDriver={() => setMode('driver')}
+              messages={messages.filter((m) => m.rideId === ride?.id)}
+              onSendMessage={(text: string) => sendMessage('passenger', text)}
+              onReadChat={() => markChatRead('passenger')}
+              onSos={() => registerSos('passenger')}
             />
           ) : (
             <Driver
               online={online} setOnline={setOnlineSync} pricing={pricing}
               earnings={earnings} trips={driverTrips}
-              ride={ride} onAction={driverAction}
+              ride={ride} onAction={driverAction} onVerifyPin={verifyPin}
+              wallet={wallet} onWithdraw={withdraw}
+              driverRecord={drivers.find((d) => d.id === 'carlos')}
+              onSubmitKyc={submitKyc}
+              messages={messages.filter((m) => m.rideId === ride?.id)}
+              onSendMessage={(text: string) => sendMessage('driver', text)}
+              onReadChat={() => markChatRead('driver')}
+              onSos={() => registerSos('driver')}
             />
           )}
           <Text style={s.footer}>
@@ -268,10 +442,154 @@ export default function App() {
   );
 }
 
+// ---------------- Componentes compartilhados ----------------
+function PixQr({ payload }: { payload: string }) {
+  // QR SIMULADO desenhado localmente (não é cobrável). O QR real virá do
+  // gateway de pagamento via backend.
+  const cells = useMemo(() => {
+    let seed = 0;
+    for (const ch of payload) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 4294967296; };
+    return Array.from({ length: 21 * 21 }, (_, i) => {
+      const x = i % 21; const y = Math.floor(i / 21);
+      const finder = (x < 7 && y < 7) || (x > 13 && y < 7) || (x < 7 && y > 13);
+      if (finder) {
+        const fx = x > 13 ? x - 14 : x; const fy = y > 13 ? y - 14 : y;
+        return fx === 0 || fx === 6 || fy === 0 || fy === 6 || (fx >= 2 && fx <= 4 && fy >= 2 && fy <= 4);
+      }
+      return rnd() > 0.52;
+    });
+  }, [payload]);
+  return (
+    <View style={s.qrBox}>
+      {cells.map((on, i) => (
+        <View key={i} style={[s.qrCell, on && s.qrOn]} />
+      ))}
+    </View>
+  );
+}
+
+function ChatPanel(p: any) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const me: 'passenger' | 'driver' = p.me;
+  const unread = (p.messages as ChatMessage[]).filter(
+    (m) => m.from !== me && !(me === 'passenger' ? m.readByPassenger : m.readByDriver),
+  ).length;
+  return (
+    <View>
+      <TouchableOpacity
+        style={s.chatBtn}
+        onPress={() => { setOpen(!open); if (!open) p.onReadChat(); }}
+      >
+        <MessageCircle size={18} color="#2563EB" />
+        <Text style={s.chatBtnTxt}>Chat com {me === 'passenger' ? 'o motorista' : 'o passageiro'}</Text>
+        {unread > 0 && <View style={s.badge}><Text style={s.badgeTxt}>{unread}</Text></View>}
+      </TouchableOpacity>
+      {unread > 0 && !open && <Text style={s.hint}>🔔 Você tem {unread} mensagem(ns) nova(s) no chat.</Text>}
+      {open && (
+        <View style={s.chatBox}>
+          {(p.messages as ChatMessage[]).length === 0 && (
+            <Text style={s.sub}>Sem mensagens ainda. Seu telefone não é exposto.</Text>
+          )}
+          {(p.messages as ChatMessage[]).map((m) => (
+            <View key={m.id} style={[s.msg, m.from === me ? s.msgMine : s.msgTheirs]}>
+              <Text style={m.from === me ? s.msgMineTxt : s.msgTxt}>{m.text}</Text>
+              <Text style={[s.msgAt, m.from === me && { color: '#DBEAFE' }]}>{m.at}</Text>
+            </View>
+          ))}
+          <View style={s.chips}>
+            {QUICK_MESSAGES.map((q) => (
+              <TouchableOpacity key={q} style={s.chip} onPress={() => p.onSendMessage(q)}>
+                <Text style={s.chipTxt}>{q}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={s.chatInputRow}>
+            <TextInput
+              style={s.chatInput} value={text} onChangeText={setText}
+              placeholder="Escreva uma mensagem..." placeholderTextColor="#94A3B8"
+              onSubmitEditing={() => { p.onSendMessage(text); setText(''); }}
+            />
+            <TouchableOpacity style={s.sendBtn} onPress={() => { p.onSendMessage(text); setText(''); }}>
+              <Text style={s.ctaTxt}>Enviar</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+function SosButton(p: any) {
+  const [open, setOpen] = useState(false);
+  const [registered, setRegistered] = useState(false);
+  return (
+    <View>
+      <TouchableOpacity style={s.sosBtn} onPress={() => setOpen(true)}>
+        <Siren size={16} color="#DC2626" />
+        <Text style={s.sosTxt}>SOS · Emergência</Text>
+      </TouchableOpacity>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={s.modalBack}>
+          <View style={s.modalCard}>
+            <Text style={s.title}>🆘 Emergência</Text>
+            <Text style={s.sub}>
+              Se você está em perigo, ligue agora para a emergência. O registro
+              de ocorrência fica salvo no app (e irá para sos_alerts no Supabase).
+            </Text>
+            <TouchableOpacity style={[s.cta, { backgroundColor: '#DC2626' }]} onPress={() => Linking.openURL('tel:190')}>
+              <Text style={s.ctaTxt}>Ligar 190 · Polícia</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[s.cta, s.ctaAlt]} onPress={() => Linking.openURL('tel:192')}>
+              <Text style={s.ctaTxt}>Ligar 192 · SAMU</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={s.cta}
+              onPress={() => { p.onSos(); setRegistered(true); }}
+            >
+              <Text style={s.ctaTxt}>{registered ? 'Ocorrência registrada ✓' : 'Registrar ocorrência no app'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.cancelBtn} onPress={() => setOpen(false)}>
+              <Text style={s.cancelTxt}>Fechar</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+function ShareRide({ ride }: { ride: Ride }) {
+  const [copied, setCopied] = useState(false);
+  const summary =
+    `Estou numa corrida Rydo 🚕\nMotorista: ${DRIVER.name} · ${DRIVER.car} · Placa ${DRIVER.plate}\n` +
+    `De: ${ride.from.name}\nPara: ${ride.to.name}\nStatus: ${STATUS_LABEL[ride.status]}\n` +
+    `Acompanhe: https://iranvilacas.github.io/rydo-corridas/?corrida=${ride.id}`;
+  return (
+    <View style={s.shareBox}>
+      <Text style={s.cardTitle}>Compartilhar corrida</Text>
+      <Text style={s.sub} selectable>{summary}</Text>
+      <TouchableOpacity
+        style={s.shareBtn}
+        onPress={async () => setCopied(await copyText(summary))}
+      >
+        <Share2 size={16} color="#FFFFFF" />
+        <Text style={s.ctaTxt}>{copied ? 'Copiado ✓ Cole no WhatsApp' : 'Copiar resumo para contato de confiança'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 // ---------------- Passageiro ----------------
 function Passenger(p: any) {
   const ride: Ride | null = p.ride;
-  if (ride && ride.status === 'finished') {
+  const [cancelWarn, setCancelWarn] = useState(false);
+  const [pixCopied, setPixCopied] = useState(false);
+  const price = priceFor(p.km, p.cat, p.minutes);
+  const pixPayload = simulatedPixPayload('preview', price);
+
+  if (ride && ride.status === 'completed') {
     return (
       <View>
         <Text style={s.title}>🏁 Você chegou!</Text>
@@ -292,6 +610,7 @@ function Passenger(p: any) {
     );
   }
   if (ride) {
+    const fee = p.pricing.cancellationFee ?? 0;
     return (
       <View>
         <Text style={s.title}>{STATUS_LABEL[ride.status]}</Text>
@@ -304,23 +623,57 @@ function Passenger(p: any) {
             </TouchableOpacity>
           </>
         ) : (
-          <View style={s.driverCard}>
-            <Image source={{ uri: DRIVER.photo }} style={s.avatar} />
-            <View style={{ flex: 1 }}>
-              <Text style={s.cardTitle}>{DRIVER.name} · ⭐ {DRIVER.rating}</Text>
-              <Text style={s.sub}>{DRIVER.car}</Text>
-              <Text style={s.sub}>{DRIVER.trips.toLocaleString('pt-BR')} corridas</Text>
+          <>
+            <View style={s.driverCard}>
+              <Image source={{ uri: DRIVER.photo }} style={s.avatar} />
+              <View style={{ flex: 1 }}>
+                <Text style={s.cardTitle}>{DRIVER.name} · ⭐ {DRIVER.rating}</Text>
+                <Text style={s.sub}>{DRIVER.car}</Text>
+                <Text style={s.sub}>{DRIVER.trips.toLocaleString('pt-BR')} corridas</Text>
+              </View>
+              <View style={s.plate}><Text style={s.plateTxt}>{DRIVER.plate}</Text></View>
             </View>
-            <View style={s.plate}><Text style={s.plateTxt}>{DRIVER.plate}</Text></View>
-          </View>
+            {(ride.status === 'accepted' || ride.status === 'arrived') && ride.pin && (
+              <View style={s.pinBox}>
+                <Text style={s.pinLabel}>🔐 PIN de embarque — informe ao motorista</Text>
+                <Text style={s.pinCode}>{ride.pin}</Text>
+                <Text style={s.sub}>{ride.pinVerified ? 'PIN confirmado ✓ Boa viagem!' : 'Ele precisa confirmar esse código antes de iniciar.'}</Text>
+              </View>
+            )}
+            <ChatPanel me="passenger" messages={p.messages} onSendMessage={p.onSendMessage} onReadChat={p.onReadChat} />
+            <ShareRide ride={ride} />
+            <SosButton onSos={p.onSos} />
+          </>
         )}
         <View style={s.progressTrack}>
-          <View style={[s.progressFill, { width: `${{ searching: 15, accepted: 40, arrived: 60, in_trip: 85, finished: 100 }[ride.status]}%` }]} />
+          <View style={[s.progressFill, { width: `${{ searching: 15, accepted: 40, arrived: 60, in_progress: 85, completed: 100 }[ride.status]}%` }]} />
         </View>
         <Text style={s.sub}>{ride.category} · {formatBRL(ride.price)} · {ride.pay}</Text>
-        <TouchableOpacity style={s.cancelBtn} onPress={p.onCancel}>
-          <X size={16} color="#DC2626" /><Text style={s.cancelTxt}>Cancelar corrida</Text>
-        </TouchableOpacity>
+        {!cancelWarn ? (
+          <TouchableOpacity
+            style={s.cancelBtn}
+            onPress={() => (ride.status === 'searching' ? p.onCancel(false) : setCancelWarn(true))}
+          >
+            <X size={16} color="#DC2626" /><Text style={s.cancelTxt}>Cancelar corrida</Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={s.warnBox}>
+            <Text style={s.cardTitle}>⚠️ Cancelar após o aceite?</Text>
+            <Text style={s.sub}>
+              O motorista já aceitou e está a caminho. Será cobrada uma taxa
+              simbólica de {formatBRL(fee)} (configurável no Admin), repassada
+              em parte ao motorista pelo deslocamento.
+            </Text>
+            <View style={s.rowBtns}>
+              <TouchableOpacity style={[s.cta, { flex: 1, marginTop: 0, backgroundColor: '#DC2626' }]} onPress={() => p.onCancel(true)}>
+                <Text style={s.ctaTxt}>Cancelar e pagar {formatBRL(fee)}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={s.declineBtn} onPress={() => setCancelWarn(false)}>
+                <Text style={s.declineTxt}>Manter corrida</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
       </View>
     );
   }
@@ -350,16 +703,51 @@ function Passenger(p: any) {
           <Text style={s.price}>{formatBRL(priceFor(p.km, c, p.minutes))}</Text>
         </TouchableOpacity>
       ))}
+
+      <Text style={s.h}>Pagamento</Text>
       <View style={s.chips}>
-        {PAYMENTS.map((pay: string) => (
-          <TouchableOpacity key={pay} style={[s.chip, p.pay === pay && s.chipOn]} onPress={() => p.setPay(pay)}>
-            <CreditCard size={13} color={p.pay === pay ? '#FFFFFF' : '#0F172A'} />
-            <Text style={[s.chipTxt, p.pay === pay && { color: '#FFFFFF' }]}>{pay}</Text>
+        {([
+          ['pix', 'Pix', QrCode], ['card', 'Cartão', CreditCard], ['cash', 'Dinheiro', Banknote],
+        ] as [PaymentMethod, string, any][]).map(([id, label, Icon]) => (
+          <TouchableOpacity key={id} style={[s.chip, p.payMethod === id && s.chipOn]} onPress={() => p.setPayMethod(id)}>
+            <Icon size={14} color={p.payMethod === id ? '#FFFFFF' : '#0F172A'} />
+            <Text style={[s.chipTxt, p.payMethod === id && { color: '#FFFFFF' }]}>{label}</Text>
           </TouchableOpacity>
         ))}
       </View>
+      {p.payMethod === 'pix' && (
+        <View style={s.payBox}>
+          <PixQr payload={pixPayload} />
+          <View style={{ flex: 1 }}>
+            <Text style={s.cardTitle}>Pix de {formatBRL(price)} (simulado)</Text>
+            <Text style={s.sub} selectable numberOfLines={3}>{pixPayload}</Text>
+            <TouchableOpacity style={s.copyBtn} onPress={async () => setPixCopied(await copyText(pixPayload))}>
+              <Copy size={14} color="#2563EB" />
+              <Text style={s.gpsTxt}>{pixCopied ? 'Código copiado ✓' : 'Copiar código Pix (copia e cola)'}</Text>
+            </TouchableOpacity>
+            <Text style={s.sub}>QR de demonstração — nenhuma cobrança real.</Text>
+          </View>
+        </View>
+      )}
+      {p.payMethod === 'card' && (
+        <View style={s.payBoxCol}>
+          <Text style={s.cardTitle}>Cartão salvo</Text>
+          {SAVED_CARDS.map((card) => (
+            <TouchableOpacity key={card} style={[s.card, p.savedCard === card && s.cardOn]} onPress={() => p.setSavedCard(card)}>
+              <CreditCard size={20} color="#0F172A" />
+              <Text style={[s.cardTitle, { flex: 1 }]}>{card}</Text>
+              {p.savedCard === card && <Check size={18} color="#2563EB" />}
+            </TouchableOpacity>
+          ))}
+          <Text style={s.sub}>Cobrança simulada ao finalizar a corrida.</Text>
+        </View>
+      )}
+      {p.payMethod === 'cash' && (
+        <Text style={s.hint}>💵 Pague {formatBRL(price)} em dinheiro direto ao motorista no fim da corrida.</Text>
+      )}
+
       <TouchableOpacity style={s.cta} onPress={p.onRequest}>
-        <Text style={s.ctaTxt}>Solicitar Corrida · {formatBRL(priceFor(p.km, p.cat, p.minutes))}</Text>
+        <Text style={s.ctaTxt}>Solicitar Corrida · {formatBRL(price)}</Text>
       </TouchableOpacity>
       {p.history.length > 0 && (
         <>
@@ -441,6 +829,17 @@ function PlaceSearch({ label, value, onPick, dot }: { label: string; value: Plac
 // ---------------- Motorista ----------------
 function Driver(p: any) {
   const ride: Ride | null = p.ride;
+  const [showWallet, setShowWallet] = useState(false);
+  const [showKyc, setShowKyc] = useState(false);
+  const [pinTyped, setPinTyped] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [docs, setDocs] = useState({ cnh: false, crlv: false, selfie: false });
+  const [kycSent, setKycSent] = useState(false);
+  const wallet: Wallet = p.wallet;
+  const pending = ride && ride.status !== 'completed'
+    ? splitFare(ride.price, p.pricing, ride.categoryId).driverNet : 0;
+  const record = p.driverRecord;
+
   return (
     <View>
       <View style={s.driverPanel}>
@@ -458,13 +857,78 @@ function Driver(p: any) {
         </TouchableOpacity>
       </View>
 
+      <View style={s.rowBtns}>
+        <TouchableOpacity style={[s.secondaryBtn, { flex: 1 }]} onPress={() => setShowWallet(!showWallet)}>
+          <WalletIcon size={17} color="#2563EB" />
+          <Text style={s.secondaryTxt}>Carteira · {formatBRL(wallet.available)}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={[s.secondaryBtn, { flex: 1 }]} onPress={() => setShowKyc(!showKyc)}>
+          <FileCheck2 size={17} color="#2563EB" />
+          <Text style={s.secondaryTxt}>Cadastro / Documentos</Text>
+        </TouchableOpacity>
+      </View>
+
+      {showWallet && (
+        <View style={s.walletBox}>
+          <Text style={s.cardTitle}>👛 Carteira do motorista</Text>
+          <Text style={s.sub}>Saldo disponível para saque: <Text style={s.price}>{formatBRL(wallet.available)}</Text></Text>
+          <Text style={s.sub}>Saldo pendente (corrida atual): {formatBRL(pending)}</Text>
+          <Text style={s.sub}>Comissão já descontada pelo app: {formatBRL(wallet.commissionTotal)}</Text>
+          <TouchableOpacity
+            style={[s.cta, wallet.available <= 0 && { backgroundColor: '#94A3B8' }]}
+            onPress={p.onWithdraw}
+          >
+            <Text style={s.ctaTxt}>Solicitar saque via Pix {wallet.available > 0 ? `· ${formatBRL(wallet.available)}` : ''}</Text>
+          </TouchableOpacity>
+          <Text style={s.sub}>Saque simulado — no real, o repasse sai pelo gateway após KYC aprovado.</Text>
+          {wallet.withdrawals.length > 0 && <Text style={s.h}>Histórico de saques</Text>}
+          {wallet.withdrawals.map((w) => (
+            <Text key={w.id} style={s.sub}>✅ {formatBRL(w.amount)} via Pix · {w.at} · {w.status === 'paid' ? 'Pago' : 'Pendente'}</Text>
+          ))}
+        </View>
+      )}
+
+      {showKyc && (
+        <View style={s.walletBox}>
+          <Text style={s.cardTitle}>📄 Cadastro de motorista (KYC)</Text>
+          <Text style={s.sub}>
+            {DRIVER.name} · {DRIVER.car} · {DRIVER.plate}
+            {record ? ` · Status: ${{ approved: 'Aprovado', pending: 'Pendente', blocked: 'Bloqueado', needs_review: 'Ajuste solicitado' }[record.status as string]}` : ''}
+          </Text>
+          {([
+            ['cnh', 'CNH (frente e verso)'], ['crlv', 'CRLV do veículo'], ['selfie', 'Selfie de verificação'],
+          ] as ['cnh' | 'crlv' | 'selfie', string][]).map(([key, label]) => (
+            <TouchableOpacity
+              key={key} style={[s.card, docs[key] && s.cardOn]}
+              onPress={() => setDocs({ ...docs, [key]: !docs[key] })}
+            >
+              <FileCheck2 size={20} color={docs[key] ? '#2563EB' : '#94A3B8'} />
+              <Text style={[s.cardTitle, { flex: 1 }]}>{label}</Text>
+              <Text style={s.sub}>{docs[key] ? `${key}.jpg enviado ✓` : 'Toque para enviar (simulado)'}</Text>
+            </TouchableOpacity>
+          ))}
+          <TouchableOpacity
+            style={[s.cta, !(docs.cnh && docs.crlv && docs.selfie) && { backgroundColor: '#94A3B8' }]}
+            onPress={() => {
+              if (!(docs.cnh && docs.crlv && docs.selfie)) return;
+              p.onSubmitKyc(docs); setKycSent(true);
+            }}
+          >
+            <Text style={s.ctaTxt}>Enviar documentos para análise</Text>
+          </TouchableOpacity>
+          {kycSent && (
+            <Text style={s.hint}>Documentos enviados ✓ Status: Pendente. Aprove no Modo Admin → Motoristas para voltar a ficar online.</Text>
+          )}
+        </View>
+      )}
+
       {!p.online && <Text style={s.hint}>Você está offline. Toque em “Offline” para ficar online e receber solicitações.</Text>}
       {p.online && !ride && <Text style={s.hint}>🟢 Online — aguardando solicitações. Peça uma corrida no Modo Passageiro para testar.</Text>}
 
       {p.online && ride && ride.status === 'searching' && (
         <View style={s.offerCard}>
           <Text style={s.offerTitle}>🔔 Nova solicitação de corrida</Text>
-          <Text style={s.offerPrice}>{formatBRL(splitFare(ride.price, p.pricing).driverNet)} <Text style={s.sub}>para você ({100 - p.pricing.commissionPct}% de {formatBRL(ride.price)})</Text></Text>
+          <Text style={s.offerPrice}>{formatBRL(splitFare(ride.price, p.pricing, ride.categoryId).driverNet)} <Text style={s.sub}>para você (de {formatBRL(ride.price)} · {PAYMENT_LABEL[ride.paymentMethod]})</Text></Text>
           <Text style={s.sub}>⚫ {ride.from.name}</Text>
           <Text style={s.sub}>🔵 {ride.to.name}</Text>
           <Text style={s.sub}>{ride.category} · {ride.km} km · ~{ride.minutes} min</Text>
@@ -479,23 +943,41 @@ function Driver(p: any) {
         </View>
       )}
 
-      {ride && ride.status !== 'searching' && ride.status !== 'finished' && (
+      {ride && ride.status !== 'searching' && ride.status !== 'completed' && (
         <View style={s.offerCard}>
           <Text style={s.offerTitle}>{STATUS_LABEL[ride.status]}</Text>
           <Text style={s.sub}>⚫ {ride.from.name}</Text>
           <Text style={s.sub}>🔵 {ride.to.name}</Text>
-          <Text style={s.sub}>{ride.category} · {ride.km} km · {formatBRL(ride.price)}</Text>
+          <Text style={s.sub}>{ride.category} · {ride.km} km · {formatBRL(ride.price)} · {ride.pay}</Text>
+          <ChatPanel me="driver" messages={p.messages} onSendMessage={p.onSendMessage} onReadChat={p.onReadChat} />
+          <SosButton onSos={p.onSos} />
           {ride.status === 'accepted' && (
             <TouchableOpacity style={s.cta} onPress={() => p.onAction('arrived')}>
               <Text style={s.ctaTxt}>Cheguei ao local</Text>
             </TouchableOpacity>
           )}
-          {ride.status === 'arrived' && (
+          {ride.status === 'arrived' && !ride.pinVerified && (
+            <View style={s.pinBox}>
+              <Text style={s.pinLabel}>🔐 Confirme o PIN de embarque do passageiro</Text>
+              <TextInput
+                style={s.pinInput} value={pinTyped} onChangeText={(v) => { setPinTyped(v.replace(/\D/g, '').slice(0, 4)); setPinError(''); }}
+                placeholder="0000" placeholderTextColor="#94A3B8" keyboardType="number-pad" maxLength={4}
+              />
+              {!!pinError && <Text style={s.pinError}>{pinError}</Text>}
+              <TouchableOpacity
+                style={s.cta}
+                onPress={() => { if (!p.onVerifyPin(pinTyped)) setPinError('PIN incorreto — confira com o passageiro.'); }}
+              >
+                <Text style={s.ctaTxt}>Validar PIN</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          {ride.status === 'arrived' && ride.pinVerified && (
             <TouchableOpacity style={s.cta} onPress={() => p.onAction('start')}>
-              <Text style={s.ctaTxt}>Iniciar viagem</Text>
+              <Text style={s.ctaTxt}>PIN confirmado ✓ Iniciar viagem</Text>
             </TouchableOpacity>
           )}
-          {ride.status === 'in_trip' && (
+          {ride.status === 'in_progress' && (
             <TouchableOpacity style={s.cta} onPress={() => p.onAction('finish')}>
               <Text style={s.ctaTxt}>Finalizar corrida</Text>
             </TouchableOpacity>
@@ -503,10 +985,13 @@ function Driver(p: any) {
         </View>
       )}
 
-      {ride && ride.status === 'finished' && (
+      {ride && ride.status === 'completed' && (
         <View style={s.offerCard}>
-          <Text style={s.offerTitle}><Check size={18} color="#2563EB" /> Corrida finalizada</Text>
-          <Text style={s.sub}>Você ganhou {formatBRL(splitFare(ride.price, p.pricing).driverNet)}. O passageiro está avaliando a viagem.</Text>
+          <Text style={s.offerTitle}>✅ Corrida finalizada</Text>
+          <Text style={s.sub}>
+            Você ganhou {formatBRL(splitFare(ride.price, p.pricing, ride.categoryId).driverNet)} — já caiu na carteira.
+            O passageiro está avaliando a viagem.
+          </Text>
         </View>
       )}
     </View>
@@ -609,5 +1094,41 @@ const s = StyleSheet.create({
   rowBtns: { flexDirection: 'row', gap: 10, marginTop: 14, alignItems: 'stretch' },
   declineBtn: { borderWidth: 1.5, borderColor: '#CBD5E1', borderRadius: 16, paddingHorizontal: 20, justifyContent: 'center', backgroundColor: '#FFFFFF' },
   declineTxt: { color: BLACK, fontWeight: '800' },
+
+  payBox: { flexDirection: 'row', gap: 14, borderWidth: 1.5, borderColor: '#E2E8F0', borderRadius: 16, padding: 14, marginTop: 10, alignItems: 'center' },
+  payBoxCol: { borderWidth: 1.5, borderColor: '#E2E8F0', borderRadius: 16, padding: 14, marginTop: 10 },
+  qrBox: { width: 105, height: 105, flexDirection: 'row', flexWrap: 'wrap', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E2E8F0', padding: 4 },
+  qrCell: { width: 4.6, height: 4.6, backgroundColor: '#FFFFFF' },
+  qrOn: { backgroundColor: '#0F172A' },
+  copyBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 8 },
+  pinBox: { backgroundColor: '#EFF6FF', borderWidth: 1.5, borderColor: BLUE, borderRadius: 16, padding: 16, marginTop: 12, alignItems: 'center' },
+  pinLabel: { color: BLACK, fontWeight: '800', fontSize: 14, textAlign: 'center' },
+  pinCode: { color: BLACK, fontWeight: '900', fontSize: 42, letterSpacing: 8, marginVertical: 6 },
+  pinInput: { backgroundColor: '#FFFFFF', borderWidth: 1.5, borderColor: '#CBD5E1', borderRadius: 14, padding: 14, fontSize: 26, fontWeight: '900', letterSpacing: 8, textAlign: 'center', width: 190, marginTop: 12, color: BLACK, outlineStyle: 'none' as any },
+  pinError: { color: '#DC2626', fontWeight: '700', marginTop: 8 },
+  chatBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, borderWidth: 1.5, borderColor: BLUE, borderRadius: 14, padding: 13, marginTop: 12, backgroundColor: '#FFFFFF' },
+  chatBtnTxt: { color: BLACK, fontWeight: '800', flex: 1 },
+  badge: { backgroundColor: '#DC2626', borderRadius: 999, minWidth: 22, height: 22, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
+  badgeTxt: { color: '#FFFFFF', fontWeight: '900', fontSize: 12 },
+  chatBox: { borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 16, padding: 12, marginTop: 10, backgroundColor: '#F8FAFC' },
+  msg: { maxWidth: '82%', borderRadius: 14, padding: 10, marginBottom: 8 },
+  msgMine: { backgroundColor: BLUE, alignSelf: 'flex-end' },
+  msgTheirs: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E2E8F0', alignSelf: 'flex-start' },
+  msgTxt: { color: BLACK, fontSize: 14 },
+  msgMineTxt: { color: '#FFFFFF', fontSize: 14 },
+  msgAt: { color: '#94A3B8', fontSize: 10, marginTop: 3 },
+  chatInputRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  chatInput: { flex: 1, backgroundColor: '#FFFFFF', borderWidth: 1.5, borderColor: '#E2E8F0', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, color: BLACK, fontSize: 15, outlineStyle: 'none' as any },
+  sendBtn: { backgroundColor: BLUE, borderRadius: 14, paddingHorizontal: 18, justifyContent: 'center' },
+  sosBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderWidth: 1.5, borderColor: '#FECACA', backgroundColor: '#FEF2F2', borderRadius: 14, padding: 12, marginTop: 12 },
+  sosTxt: { color: '#DC2626', fontWeight: '900' },
+  modalBack: { flex: 1, backgroundColor: 'rgba(15,23,42,0.55)', alignItems: 'center', justifyContent: 'center', padding: 20 },
+  modalCard: { backgroundColor: '#FFFFFF', borderRadius: 22, padding: 22, width: '100%', maxWidth: 460 },
+  shareBox: { borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 16, padding: 14, marginTop: 12 },
+  shareBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: BLACK, borderRadius: 14, padding: 14, marginTop: 10 },
+  warnBox: { backgroundColor: '#FEF2F2', borderWidth: 1.5, borderColor: '#FECACA', borderRadius: 16, padding: 16, marginTop: 12 },
+  secondaryBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderWidth: 1.5, borderColor: '#E2E8F0', backgroundColor: '#FFFFFF', borderRadius: 14, padding: 13 },
+  secondaryTxt: { color: BLACK, fontWeight: '800', fontSize: 13 },
+  walletBox: { borderWidth: 1.5, borderColor: '#E2E8F0', borderRadius: 16, padding: 16, marginTop: 12, backgroundColor: '#FFFFFF' },
   footer: { color: '#94A3B8', fontSize: 11, marginTop: 18, lineHeight: 16 },
 });
