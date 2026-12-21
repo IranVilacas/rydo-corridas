@@ -1,339 +1,565 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import {
+  Image, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
+} from 'react-native';
 import * as Location from 'expo-location';
-import { supabase, supabaseConfigured } from './src/supabase';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
-import { PLACES, CATEGORIES, DRIVERS, estimate, formatBRL, Place, Category } from './src/rides';
+import {
+  Bike, Car, Check, Clock, CreditCard, History, MapPin, Navigation, Power, Star, User, X,
+} from 'lucide-react-native';
+import MapView, { LatLng } from './src/MapView';
+import { PLACES, CATEGORIES, DRIVER, estimate, priceFor, formatBRL, Place, Category } from './src/rides';
+import { supabase, supabaseConfigured } from './src/supabase';
 
-type Stage = 'home' | 'searching' | 'accepted' | 'arriving' | 'trip' | 'done';
-type Ride = { id: string; from: string; to: string; cat: string; price: number; driver: string; rating: number; date: string; pay: string };
+type Mode = 'passenger' | 'driver';
+type RideStatus = 'searching' | 'accepted' | 'arrived' | 'in_trip' | 'finished';
+type Ride = {
+  id: string; from: Place; to: Place; category: string; price: number;
+  km: number; minutes: number; status: RideStatus; pay: string; createdAt: string;
+};
+type HistoryItem = { id: string; from: string; to: string; category: string; price: number; rating: number; date: string };
+type Persisted = { ride: Ride | null; history: HistoryItem[]; earnings: number; driverTrips: number; online: boolean };
 
-const PAYMENTS = ['Pix (simulado)', 'Cartão •••• 4242 (simulado)', 'Dinheiro'];
+const PAYMENTS = ['Pix', 'Cartão •••• 4242', 'Dinheiro'];
+const STORE_KEY = 'rydo-state-v2';
+const STATUS_LABEL: Record<RideStatus, string> = {
+  searching: 'Procurando motorista...',
+  accepted: 'Motorista a caminho — indo até você',
+  arrived: 'Motorista chegou ao local de embarque',
+  in_trip: 'Em viagem',
+  finished: 'Corrida finalizada',
+};
 
 export default function App() {
-  const [mode, setMode] = useState<'passenger' | 'driver'>('passenger');
+  const [mode, setMode] = useState<Mode>('passenger');
   const [from, setFrom] = useState<Place>(PLACES[0]);
   const [to, setTo] = useState<Place>(PLACES[1]);
   const [cat, setCat] = useState<Category>(CATEGORIES[0]);
   const [pay, setPay] = useState(PAYMENTS[0]);
-  const [stage, setStage] = useState<Stage>('home');
-  const [progress, setProgress] = useState(0);
-  const [driver, setDriver] = useState(DRIVERS[0]);
-  const [history, setHistory] = useState<Ride[]>([]);
-  const [stars, setStars] = useState(0);
-  const [online, setOnline] = useState(false);
+  const [route, setRoute] = useState<LatLng[]>([]);
+  const [routeInfo, setRouteInfo] = useState<{ km: number; minutes: number } | null>(null);
+  const [ride, setRide] = useState<Ride | null>(null);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
   const [earnings, setEarnings] = useState(0);
   const [driverTrips, setDriverTrips] = useState(0);
-  const [offer, setOffer] = useState<null | { from: Place; to: Place; price: number }>(null);
-  const [gps, setGps] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [userEmail, setUserEmail] = useState('');
-  const [authMsg, setAuthMsg] = useState('');
-  const [driverForm, setDriverForm] = useState({ name: '', cnh: '', category: 'B', model: '', plate: '', year: '' });
-  const [driverMsg, setDriverMsg] = useState('');
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [online, setOnline] = useState(false);
+  const [stars, setStars] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const [gpsMsg, setGpsMsg] = useState('');
+  const [carPos, setCarPos] = useState<LatLng | null>(null);
+  const animRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const est = useMemo(() => estimate(from, to, cat), [from, to, cat]);
-
+  // ---- estado persistente compartilhado passageiro <-> motorista ----
   useEffect(() => {
-    AsyncStorage.getItem('rydo-history').then((v) => { if (v) setHistory(JSON.parse(v)); }).catch(() => {});
+    AsyncStorage.getItem(STORE_KEY)
+      .then((v) => {
+        if (v) {
+          const p: Persisted = JSON.parse(v);
+          setRide(p.ride); setHistory(p.history || []);
+          setEarnings(p.earnings || 0); setDriverTrips(p.driverTrips || 0); setOnline(!!p.online);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoaded(true));
   }, []);
 
-  useEffect(() => () => { if (timer.current) clearInterval(timer.current); }, []);
+  useEffect(() => {
+    if (!loaded) return;
+    const p: Persisted = { ride, history, earnings, driverTrips, online };
+    AsyncStorage.setItem(STORE_KEY, JSON.stringify(p)).catch(() => {});
+  }, [loaded, ride, history, earnings, driverTrips, online]);
 
-  function runStage(next: Stage, ms: number, after?: () => void) {
-    setStage(next); setProgress(0);
-    if (timer.current) clearInterval(timer.current);
+  // ---- rota real via OSRM (grátis, sem chave); fallback estimativa ----
+  const activeFrom = ride ? ride.from : from;
+  const activeTo = ride ? ride.to : to;
+  useEffect(() => {
+    let cancelled = false;
+    const url = `https://router.project-osrm.org/route/v1/driving/${activeFrom.lng},${activeFrom.lat};${activeTo.lng},${activeTo.lat}?overview=full&geometries=geojson`;
+    fetch(url)
+      .then((r) => r.json())
+      .then((j) => {
+        if (cancelled) return;
+        const r0 = j?.routes?.[0];
+        if (r0?.geometry?.coordinates?.length) {
+          setRoute(r0.geometry.coordinates.map((c: number[]) => ({ lat: c[1], lng: c[0] })));
+          setRouteInfo({
+            km: Math.round((r0.distance / 1000) * 10) / 10,
+            minutes: Math.max(3, Math.round(r0.duration / 60)),
+          });
+        } else throw new Error('sem rota');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRoute([activeFrom, activeTo]);
+        const e = estimate(activeFrom, activeTo, CATEGORIES[0]);
+        setRouteInfo({ km: e.km, minutes: e.minutes });
+      });
+    return () => { cancelled = true; };
+  }, [activeFrom, activeTo]);
+
+  const km = routeInfo?.km ?? estimate(from, to, cat).km;
+  const minutes = routeInfo?.minutes ?? estimate(from, to, cat).minutes;
+
+  // ---- animação do carro no mapa conforme o status ----
+  useEffect(() => {
+    if (animRef.current) clearInterval(animRef.current);
+    if (!ride || ride.status === 'searching' || ride.status === 'finished' || route.length < 2) {
+      setCarPos(ride && ride.status !== 'searching' ? { lat: ride.from.lat, lng: ride.from.lng } : null);
+      return;
+    }
+    if (ride.status === 'arrived') { setCarPos({ lat: ride.from.lat, lng: ride.from.lng }); return; }
     const start = Date.now();
-    timer.current = setInterval(() => {
-      const p = Math.min(1, (Date.now() - start) / ms);
-      setProgress(p);
-      if (p >= 1) { if (timer.current) clearInterval(timer.current); if (after) after(); }
-    }, 100);
-  }
-
-  function request() {
-    setDriver(DRIVERS[Math.floor(Math.random() * DRIVERS.length)]);
-    runStage('searching', 2500, () =>
-      runStage('accepted', 1500, () =>
-        runStage('arriving', 5000, () =>
-          runStage('trip', 7000, () => setStage('done')))));
-  }
-
-  function cancel() {
-    if (timer.current) clearInterval(timer.current);
-    setStage('home'); setProgress(0);
-  }
-
-  async function finish() {
-    const ride: Ride = {
-      id: String(Date.now()), from: from.name, to: to.name, cat: cat.name,
-      price: est.price, driver: driver.name, rating: stars || 5,
-      date: new Date().toLocaleString('pt-BR'), pay,
-    };
-    const next = [ride, ...history];
-    setHistory(next);
-    try { await AsyncStorage.setItem('rydo-history', JSON.stringify(next)); } catch {}
-    setStars(0); setStage('home'); setProgress(0);
-  }
-
-  function toggleOnline() {
-    const next = !online;
-    setOnline(next);
-    if (next) {
-      const f = PLACES[Math.floor(Math.random() * 6)];
-      const t = PLACES[1 + Math.floor(Math.random() * 8)];
-      setOffer({ from: f, to: t, price: estimate(f, t, CATEGORIES[0]).price });
-    } else setOffer(null);
-  }
-
-  function acceptOffer() {
-    if (!offer) return;
-    setEarnings((e) => Math.round((e + offer.price * 0.8) * 100) / 100);
-    setDriverTrips((n) => n + 1);
-    setOffer(null);
-    setTimeout(() => {
-      const f = PLACES[Math.floor(Math.random() * 6)];
-      const t = PLACES[1 + Math.floor(Math.random() * 8)];
-      setOffer({ from: f, to: t, price: estimate(f, t, CATEGORIES[0]).price });
-    }, 3000);
-  }
+    const dur = ride.status === 'accepted' ? 9000 : 14000;
+    animRef.current = setInterval(() => {
+      const p = Math.min(1, (Date.now() - start) / dur);
+      const idx = ride.status === 'accepted'
+        ? Math.floor((1 - p) * Math.min(30, route.length - 1))
+        : Math.floor(p * (route.length - 1));
+      const pt = route[Math.max(0, Math.min(route.length - 1, idx))];
+      if (pt) setCarPos(pt);
+      if (p >= 1 && animRef.current) clearInterval(animRef.current);
+    }, 250);
+    return () => { if (animRef.current) clearInterval(animRef.current); };
+  }, [ride?.status, route]);
 
   async function useMyLocation() {
     try {
       const perm = await Location.requestForegroundPermissionsAsync();
-      if (perm.status !== 'granted') { setGps('Permissão de localização negada.'); return; }
+      if (perm.status !== 'granted') { setGpsMsg('Permissão de localização negada — usando local simulado.'); return; }
       const pos = await Location.getCurrentPositionAsync({});
-      setGps(`📍 Sua posição real: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`);
-    } catch { setGps('Não foi possível obter a localização neste aparelho/navegador.'); }
+      setFrom({ id: 'gps', name: 'Minha localização atual', lat: pos.coords.latitude, lng: pos.coords.longitude });
+      setGpsMsg('📍 Origem definida pelo seu GPS.');
+    } catch {
+      setGpsMsg('GPS indisponível aqui — usando local simulado.');
+    }
   }
 
-  async function signUpOrIn(signUp: boolean) {
-    if (!supabase) { setAuthMsg('Supabase não configurado: preencha o .env (veja .env.example) e rode supabase/schema.sql.'); return; }
-    const fn = signUp ? supabase.auth.signUp.bind(supabase.auth) : supabase.auth.signInWithPassword.bind(supabase.auth);
-    const { data, error } = await fn({ email: email.trim(), password });
-    if (error) { setAuthMsg(error.message); return; }
-    setUserEmail(data.user?.email || email.trim());
-    setAuthMsg(signUp ? 'Conta criada. Confirme o e-mail se o Supabase pedir.' : 'Login feito ✅');
-  }
-
-  async function registerDriver() {
-    if (!supabase) { setDriverMsg('Supabase não configurado: cadastro real de motorista exige o .env + schema.sql.'); return; }
-    const { data: auth } = await supabase.auth.getUser();
-    if (!auth.user) { setDriverMsg('Faça login primeiro (seção Conta).'); return; }
-    await supabase.from('profiles').upsert({ id: auth.user.id, full_name: driverForm.name, role: 'driver' });
-    const { error } = await supabase.from('drivers').upsert({
-      id: auth.user.id, cnh_number: driverForm.cnh, cnh_category: driverForm.category,
-      cnh_expires: '2030-01-01', vehicle_model: driverForm.model,
-      vehicle_plate: driverForm.plate.toUpperCase(), vehicle_year: Number(driverForm.year) || 2020,
-      status: 'pending',
+  function requestRide() {
+    setRide({
+      id: String(Date.now()), from, to, category: cat.name,
+      price: priceFor(km, cat), km, minutes, status: 'searching', pay,
+      createdAt: new Date().toISOString(),
     });
-    setDriverMsg(error ? error.message : 'Cadastro enviado ✅ Status: aguardando aprovação manual e verificação de documentos/antecedentes.');
+    setStars(0);
   }
 
-  const carX = stage === 'trip' ? from.x + (to.x - from.x) * progress : stage === 'arriving' || stage === 'accepted' ? from.x - 18 + 18 * progress : from.x;
-  const carY = stage === 'trip' ? from.y + (to.y - from.y) * progress : from.y - 10 + 10 * progress;
+  function cancelRide() { setRide(null); }
+
+  function driverAction(action: 'accept' | 'decline' | 'arrived' | 'start' | 'finish') {
+    if (!ride) return;
+    if (action === 'decline') { setRide(null); return; }
+    if (action === 'accept') setRide({ ...ride, status: 'accepted' });
+    if (action === 'arrived') setRide({ ...ride, status: 'arrived' });
+    if (action === 'start') setRide({ ...ride, status: 'in_trip' });
+    if (action === 'finish') {
+      setRide({ ...ride, status: 'finished' });
+      setEarnings((e) => Math.round((e + ride.price * 0.8) * 100) / 100);
+      setDriverTrips((n) => n + 1);
+    }
+  }
+
+  function finishRating() {
+    if (!ride) return;
+    setHistory((h) => [{
+      id: ride.id, from: ride.from.name, to: ride.to.name, category: ride.category,
+      price: ride.price, rating: stars || 5, date: new Date().toLocaleString('pt-BR'),
+    }, ...h]);
+    setRide(null); setStars(0); setMode('passenger');
+  }
 
   return (
-    <ScrollView style={s.root} contentContainerStyle={s.content}>
+    <View style={s.root}>
       <StatusBar style="light" />
-      <Text style={s.logo}>🚕 Rydo</Text>
-      <Text style={s.sub}>Corridas em Rio das Ostras e região — protótipo</Text>
-
-      <View style={s.toggle}>
-        <TouchableOpacity style={[s.toggleBtn, mode === 'passenger' && s.toggleOn]} onPress={() => setMode('passenger')}>
-          <Text style={s.toggleTxt}>Passageiro</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={[s.toggleBtn, mode === 'driver' && s.toggleOn]} onPress={() => setMode('driver')}>
-          <Text style={s.toggleTxt}>Motorista</Text>
-        </TouchableOpacity>
+      <View style={s.mapWrap}>
+        <MapView from={activeFrom} to={activeTo} route={route} car={carPos} />
       </View>
 
-      {mode === 'passenger' ? (
-        <>
-          <View style={s.map}>
-            {PLACES.map((p) => (
-              <View key={p.id} style={[s.pin, { left: `${p.x}%`, top: `${p.y}%` }]}>
-                <Text style={{ fontSize: 10 }}>{p.id === from.id ? '🟢' : p.id === to.id ? '🔴' : '·'}</Text>
-              </View>
-            ))}
-            {(stage === 'arriving' || stage === 'trip' || stage === 'accepted') && (
-              <Text style={[s.car, { left: `${carX}%`, top: `${carY}%` }]}>🚗</Text>
-            )}
-            <Text style={s.mapLabel}>Mapa ilustrativo (simulado)</Text>
-          </View>
-
-          {stage === 'home' && (
-            <>
-              <Text style={s.h}>De onde você sai?</Text>
-              <View style={s.chips}>
-                {PLACES.map((p) => (
-                  <TouchableOpacity key={p.id} style={[s.chip, from.id === p.id && s.chipOn]} onPress={() => setFrom(p)}>
-                    <Text style={s.chipTxt}>{p.name}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <Text style={s.h}>Para onde vai?</Text>
-              <View style={s.chips}>
-                {PLACES.filter((p) => p.id !== from.id).map((p) => (
-                  <TouchableOpacity key={p.id} style={[s.chip, to.id === p.id && s.chipOn]} onPress={() => setTo(p)}>
-                    <Text style={s.chipTxt}>{p.name}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <Text style={s.h}>Categoria</Text>
-              {CATEGORIES.map((c) => {
-                const e = estimate(from, to, c);
-                return (
-                  <TouchableOpacity key={c.id} style={[s.card, cat.id === c.id && s.cardOn]} onPress={() => setCat(c)}>
-                    <Text style={s.cardTitle}>{c.icon} {c.name} · chega em ~{c.etaMin} min</Text>
-                    <Text style={s.cardSub}>{c.desc}</Text>
-                    <Text style={s.price}>{formatBRL(e.price)} · {e.km} km · ~{e.minutes} min de viagem</Text>
-                  </TouchableOpacity>
-                );
-              })}
-              <Text style={s.h}>Pagamento</Text>
-              <View style={s.chips}>
-                {PAYMENTS.map((p) => (
-                  <TouchableOpacity key={p} style={[s.chip, pay === p && s.chipOn]} onPress={() => setPay(p)}>
-                    <Text style={s.chipTxt}>{p}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <TouchableOpacity style={s.cta} onPress={request}>
-                <Text style={s.ctaTxt}>Chamar {cat.name} · {formatBRL(est.price)}</Text>
-              </TouchableOpacity>
-            </>
-          )}
-
-          {stage !== 'home' && stage !== 'done' && (
-            <View style={s.card}>
-              <Text style={s.cardTitle}>
-                {stage === 'searching' && '🔎 Procurando motorista perto de você…'}
-                {stage === 'accepted' && `✅ ${driver.name} aceitou sua corrida!`}
-                {stage === 'arriving' && `🚗 ${driver.name} está a caminho do embarque…`}
-                {stage === 'trip' && `🛣️ A caminho de ${to.name}…`}
-              </Text>
-              {(stage === 'accepted' || stage === 'arriving' || stage === 'trip') && (
-                <Text style={s.cardSub}>{driver.car} · placa {driver.plate} · ⭐ {driver.rating} · {driver.trips} corridas</Text>
-              )}
-              <View style={s.bar}><View style={[s.barFill, { width: `${Math.round(progress * 100)}%` }]} /></View>
-              <Text style={s.cardSub}>{from.name} → {to.name} · {formatBRL(est.price)} · {pay}</Text>
-              <TouchableOpacity style={s.cancel} onPress={cancel}><Text style={s.cancelTxt}>Cancelar corrida</Text></TouchableOpacity>
-            </View>
-          )}
-
-          {stage === 'done' && (
-            <View style={s.card}>
-              <Text style={s.cardTitle}>🏁 Você chegou!</Text>
-              <Text style={s.cardSub}>{from.name} → {to.name} · {formatBRL(est.price)} pago via {pay}</Text>
-              <Text style={s.h}>Avalie {driver.name}</Text>
-              <View style={{ flexDirection: 'row', gap: 6 }}>
-                {[1, 2, 3, 4, 5].map((n) => (
-                  <TouchableOpacity key={n} onPress={() => setStars(n)}>
-                    <Text style={{ fontSize: 34 }}>{n <= stars ? '⭐' : '☆'}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <TouchableOpacity style={s.cta} onPress={finish}><Text style={s.ctaTxt}>Concluir</Text></TouchableOpacity>
-            </View>
-          )}
-
-          {history.length > 0 && (
-            <>
-              <Text style={s.h}>Histórico</Text>
-              {history.map((r) => (
-                <View key={r.id} style={s.card}>
-                  <Text style={s.cardTitle}>{r.from} → {r.to}</Text>
-                  <Text style={s.cardSub}>{r.date} · {r.cat} · {r.driver} · ⭐ {r.rating} · {formatBRL(r.price)} · {r.pay}</Text>
-                </View>
-              ))}
-            </>
-          )}
-        </>
-      ) : (
-        <>
-          <View style={s.card}>
-            <Text style={s.cardTitle}>{online ? '🟢 Você está online' : '⚪ Você está offline'}</Text>
-            <Text style={s.cardSub}>Ganhos hoje (simulado): {formatBRL(earnings)} · {driverTrips} corrida(s)</Text>
-            <TouchableOpacity style={s.cta} onPress={toggleOnline}>
-              <Text style={s.ctaTxt}>{online ? 'Ficar offline' : 'Ficar online e receber corridas'}</Text>
-            </TouchableOpacity>
-          </View>
-          {online && offer && (
-            <View style={s.card}>
-              <Text style={s.cardTitle}>🔔 Nova corrida!</Text>
-              <Text style={s.cardSub}>{offer.from.name} → {offer.to.name}</Text>
-              <Text style={s.price}>Você recebe ~{formatBRL(offer.price * 0.8)} (80% de {formatBRL(offer.price)})</Text>
-              <TouchableOpacity style={s.cta} onPress={acceptOffer}><Text style={s.ctaTxt}>Aceitar corrida</Text></TouchableOpacity>
-              <TouchableOpacity style={s.cancel} onPress={() => setOffer(null)}><Text style={s.cancelTxt}>Recusar</Text></TouchableOpacity>
-            </View>
-          )}
-          {online && !offer && <Text style={s.cardSub}>Aguardando chamadas na sua região…</Text>}
-        </>
-      )}
-
-      <Text style={s.h}>📍 Localização real</Text>
-      <TouchableOpacity style={s.cta} onPress={useMyLocation}><Text style={s.ctaTxt}>Usar minha localização (GPS)</Text></TouchableOpacity>
-      {!!gps && <Text style={s.cardSub}>{gps}</Text>}
-
-      <Text style={s.h}>👤 Conta {supabaseConfigured ? '(Supabase conectado)' : '(modo demonstração)'}</Text>
-      {!!userEmail && <Text style={s.cardSub}>Logado como {userEmail}</Text>}
-      <TextInput style={s.input} placeholder="E-mail" placeholderTextColor="#62798F" autoCapitalize="none" value={email} onChangeText={setEmail} />
-      <TextInput style={s.input} placeholder="Senha" placeholderTextColor="#62798F" secureTextEntry value={password} onChangeText={setPassword} />
-      <View style={{ flexDirection: 'row', gap: 8 }}>
-        <TouchableOpacity style={[s.cta, { flex: 1 }]} onPress={() => signUpOrIn(false)}><Text style={s.ctaTxt}>Entrar</Text></TouchableOpacity>
-        <TouchableOpacity style={[s.cta, { flex: 1, backgroundColor: '#2ECC71' }]} onPress={() => signUpOrIn(true)}><Text style={s.ctaTxt}>Criar conta</Text></TouchableOpacity>
+      {/* Cabeçalho preto + seletor de perfil */}
+      <View style={s.header}>
+        <Text style={s.logo}>Rydo</Text>
+        <View style={s.selector}>
+          <TouchableOpacity style={[s.selBtn, mode === 'passenger' && s.selOn]} onPress={() => setMode('passenger')}>
+            <User size={16} color={mode === 'passenger' ? '#0F172A' : '#FFFFFF'} />
+            <Text style={[s.selTxt, mode === 'passenger' && s.selTxtOn]}>Passageiro</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[s.selBtn, mode === 'driver' && s.selOn]} onPress={() => setMode('driver')}>
+            <Car size={16} color={mode === 'driver' ? '#0F172A' : '#FFFFFF'} />
+            <Text style={[s.selTxt, mode === 'driver' && s.selTxtOn]}>Motorista</Text>
+          </TouchableOpacity>
+        </View>
       </View>
-      {!!authMsg && <Text style={s.cardSub}>{authMsg}</Text>}
 
-      <Text style={s.h}>🧾 Cadastro de motorista</Text>
-      <Text style={s.cardSub}>Envie os dados; a aprovação é manual, após conferir CNH, veículo e antecedentes. Foto da CNH vai para o bucket privado driver-documents do Supabase.</Text>
-      {([['name', 'Nome completo'], ['cnh', 'Número da CNH'], ['category', 'Categoria (B, AB…)'], ['model', 'Modelo do veículo'], ['plate', 'Placa'], ['year', 'Ano do veículo']] as const).map(([k, label]) => (
-        <TextInput key={k} style={s.input} placeholder={label} placeholderTextColor="#62798F"
-          value={driverForm[k]} onChangeText={(v) => setDriverForm({ ...driverForm, [k]: v })} />
-      ))}
-      <TouchableOpacity style={s.cta} onPress={registerDriver}><Text style={s.ctaTxt}>Enviar cadastro para aprovação</Text></TouchableOpacity>
-      {!!driverMsg && <Text style={s.cardSub}>{driverMsg}</Text>}
-
-      <Text style={s.footer}>
-        Protótipo original de Iran Vilacas. Motoristas, mapa, preços e pagamentos são simulados — nenhuma corrida ou cobrança real acontece aqui.
-      </Text>
-    </ScrollView>
+      {/* Bottom sheet */}
+      <View style={s.sheet}>
+        <View style={s.handle} />
+        <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+          {mode === 'passenger' ? (
+            <Passenger
+              from={from} to={to} setFrom={setFrom} setTo={setTo}
+              cat={cat} setCat={setCat} km={km} minutes={minutes}
+              pay={pay} setPay={setPay} ride={ride}
+              onRequest={requestRide} onCancel={cancelRide}
+              stars={stars} setStars={setStars} onFinishRating={finishRating}
+              history={history} onGps={useMyLocation} gpsMsg={gpsMsg}
+              goDriver={() => setMode('driver')}
+            />
+          ) : (
+            <Driver
+              online={online} setOnline={setOnline}
+              earnings={earnings} trips={driverTrips}
+              ride={ride} onAction={driverAction}
+            />
+          )}
+          <Text style={s.footer}>
+            Rydo — protótipo de Iran Vilacas para testes. Mapa © OpenStreetMap/CARTO, rota OSRM.
+            Corridas e pagamentos são simulados; nenhuma cobrança real acontece aqui.
+            {supabaseConfigured ? ' Supabase conectado.' : ''}
+          </Text>
+        </ScrollView>
+      </View>
+    </View>
   );
 }
 
+// ---------------- Passageiro ----------------
+function Passenger(p: any) {
+  const ride: Ride | null = p.ride;
+  if (ride && ride.status === 'finished') {
+    return (
+      <View>
+        <Text style={s.title}>🏁 Você chegou!</Text>
+        <Text style={s.sub}>{ride.from.name} → {ride.to.name}</Text>
+        <Text style={s.price}>{formatBRL(ride.price)} · {ride.pay} (simulado)</Text>
+        <Text style={s.h}>Avalie {DRIVER.name}</Text>
+        <View style={s.starsRow}>
+          {[1, 2, 3, 4, 5].map((n) => (
+            <TouchableOpacity key={n} onPress={() => p.setStars(n)}>
+              <Star size={36} color="#2563EB" fill={n <= p.stars ? '#2563EB' : 'none'} />
+            </TouchableOpacity>
+          ))}
+        </View>
+        <TouchableOpacity style={s.cta} onPress={p.onFinishRating}>
+          <Text style={s.ctaTxt}>Concluir</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+  if (ride) {
+    return (
+      <View>
+        <Text style={s.title}>{STATUS_LABEL[ride.status]}</Text>
+        {ride.status === 'searching' ? (
+          <>
+            <Text style={s.sub}>{ride.from.name} → {ride.to.name} · {ride.km} km · ~{ride.minutes} min · {formatBRL(ride.price)}</Text>
+            <Text style={s.hint}>Para testar o fluxo completo, toque em “Motorista” no topo e aceite a corrida.</Text>
+            <TouchableOpacity style={[s.cta, s.ctaAlt]} onPress={p.goDriver}>
+              <Text style={s.ctaTxt}>Ir para Modo Motorista</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <View style={s.driverCard}>
+            <Image source={{ uri: DRIVER.photo }} style={s.avatar} />
+            <View style={{ flex: 1 }}>
+              <Text style={s.cardTitle}>{DRIVER.name} · ⭐ {DRIVER.rating}</Text>
+              <Text style={s.sub}>{DRIVER.car}</Text>
+              <Text style={s.sub}>{DRIVER.trips.toLocaleString('pt-BR')} corridas</Text>
+            </View>
+            <View style={s.plate}><Text style={s.plateTxt}>{DRIVER.plate}</Text></View>
+          </View>
+        )}
+        <View style={s.progressTrack}>
+          <View style={[s.progressFill, { width: `${{ searching: 15, accepted: 40, arrived: 60, in_trip: 85, finished: 100 }[ride.status]}%` }]} />
+        </View>
+        <Text style={s.sub}>{ride.category} · {formatBRL(ride.price)} · {ride.pay}</Text>
+        <TouchableOpacity style={s.cancelBtn} onPress={p.onCancel}>
+          <X size={16} color="#DC2626" /><Text style={s.cancelTxt}>Cancelar corrida</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+  return (
+    <View>
+      <Text style={s.title}>Para onde você vai?</Text>
+      <PlaceSearch label="Origem" value={p.from} onPick={p.setFrom} dot="#0F172A" />
+      <PlaceSearch label="Destino" value={p.to} onPick={p.setTo} dot="#2563EB" />
+      <TouchableOpacity style={s.gpsBtn} onPress={p.onGps}>
+        <Navigation size={15} color="#2563EB" />
+        <Text style={s.gpsTxt}>Usar minha localização atual</Text>
+      </TouchableOpacity>
+      {!!p.gpsMsg && <Text style={s.sub}>{p.gpsMsg}</Text>}
+      <View style={s.routeInfo}>
+        <Clock size={15} color="#2563EB" />
+        <Text style={s.routeTxt}>{p.km} km · ~{p.minutes} min de viagem</Text>
+      </View>
+      {CATEGORIES.map((c) => (
+        <TouchableOpacity key={c.id} style={[s.card, p.cat.id === c.id && s.cardOn]} onPress={() => p.setCat(c)}>
+          <View style={s.cardIcon}>
+            {c.id === 'moto' ? <Bike size={24} color="#0F172A" /> : <Car size={24} color="#0F172A" />}
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={s.cardTitle}>{c.name} · chega em ~{c.etaMin} min</Text>
+            <Text style={s.sub}>{c.desc}</Text>
+          </View>
+          <Text style={s.price}>{formatBRL(priceFor(p.km, c))}</Text>
+        </TouchableOpacity>
+      ))}
+      <View style={s.chips}>
+        {PAYMENTS.map((pay: string) => (
+          <TouchableOpacity key={pay} style={[s.chip, p.pay === pay && s.chipOn]} onPress={() => p.setPay(pay)}>
+            <CreditCard size={13} color={p.pay === pay ? '#FFFFFF' : '#0F172A'} />
+            <Text style={[s.chipTxt, p.pay === pay && { color: '#FFFFFF' }]}>{pay}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <TouchableOpacity style={s.cta} onPress={p.onRequest}>
+        <Text style={s.ctaTxt}>Solicitar Corrida · {formatBRL(priceFor(p.km, p.cat))}</Text>
+      </TouchableOpacity>
+      {p.history.length > 0 && (
+        <>
+          <View style={s.histHead}><History size={16} color="#0F172A" /><Text style={s.h}>Histórico</Text></View>
+          {p.history.map((h: HistoryItem) => (
+            <View key={h.id} style={s.histCard}>
+              <Text style={s.cardTitle}>{h.from} → {h.to}</Text>
+              <Text style={s.sub}>{h.date} · {h.category} · ⭐ {h.rating} · {formatBRL(h.price)}</Text>
+            </View>
+          ))}
+        </>
+      )}
+    </View>
+  );
+}
+
+// Busca de endereço: Nominatim (grátis) com fallback para locais pré-cadastrados.
+function PlaceSearch({ label, value, onPick, dot }: { label: string; value: Place; onPick: (p: Place) => void; dot: string }) {
+  const [text, setText] = useState(value.name);
+  const [suggestions, setSuggestions] = useState<Place[]>([]);
+  const [open, setOpen] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => { setText(value.name); }, [value]);
+
+  function onChange(t: string) {
+    setText(t); setOpen(true);
+    if (timer.current) clearTimeout(timer.current);
+    const q = t.trim().toLowerCase();
+    const local = PLACES.filter((pl) => pl.name.toLowerCase().includes(q));
+    setSuggestions(local);
+    if (t.trim().length < 3) return;
+    timer.current = setTimeout(() => {
+      fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=br&q=${encodeURIComponent(t)}`, {
+        headers: { Accept: 'application/json' },
+      })
+        .then((r) => r.json())
+        .then((j: any[]) => {
+          if (Array.isArray(j) && j.length) {
+            setSuggestions(j.map((r, i) => ({
+              id: `nom-${r.place_id || i}`,
+              name: String(r.display_name).split(',').slice(0, 3).join(','),
+              lat: parseFloat(r.lat), lng: parseFloat(r.lon),
+            })));
+          }
+        })
+        .catch(() => {});
+    }, 450);
+  }
+
+  return (
+    <View style={{ zIndex: open ? 10 : 1 }}>
+      <View style={s.searchRow}>
+        <View style={[s.dot, { backgroundColor: dot }]} />
+        <TextInput
+          style={s.searchInput}
+          value={text}
+          onChangeText={onChange}
+          onFocus={() => { setOpen(true); setSuggestions(PLACES); }}
+          placeholder={label}
+          placeholderTextColor="#94A3B8"
+        />
+        <MapPin size={16} color="#94A3B8" />
+      </View>
+      {open && suggestions.length > 0 && (
+        <View style={s.suggBox}>
+          {suggestions.slice(0, 6).map((pl) => (
+            <TouchableOpacity key={pl.id} style={s.sugg} onPress={() => { onPick(pl); setText(pl.name); setOpen(false); }}>
+              <MapPin size={14} color="#2563EB" />
+              <Text style={s.suggTxt} numberOfLines={1}>{pl.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+// ---------------- Motorista ----------------
+function Driver(p: any) {
+  const ride: Ride | null = p.ride;
+  return (
+    <View>
+      <View style={s.driverPanel}>
+        <View>
+          <Text style={s.panelLabel}>Ganhos de hoje</Text>
+          <Text style={s.panelValue}>{formatBRL(p.earnings)}</Text>
+          <Text style={s.panelSub}>{p.trips} corrida(s) concluída(s)</Text>
+        </View>
+        <TouchableOpacity
+          style={[s.powerBtn, p.online ? s.powerOn : s.powerOff]}
+          onPress={() => p.setOnline(!p.online)}
+        >
+          <Power size={18} color="#FFFFFF" />
+          <Text style={s.powerTxt}>{p.online ? 'Online' : 'Offline'}</Text>
+        </TouchableOpacity>
+      </View>
+
+      {!p.online && <Text style={s.hint}>Você está offline. Toque em “Offline” para ficar online e receber solicitações.</Text>}
+      {p.online && !ride && <Text style={s.hint}>🟢 Online — aguardando solicitações. Peça uma corrida no Modo Passageiro para testar.</Text>}
+
+      {p.online && ride && ride.status === 'searching' && (
+        <View style={s.offerCard}>
+          <Text style={s.offerTitle}>🔔 Nova solicitação de corrida</Text>
+          <Text style={s.offerPrice}>{formatBRL(ride.price * 0.8)} <Text style={s.sub}>para você (80% de {formatBRL(ride.price)})</Text></Text>
+          <Text style={s.sub}>⚫ {ride.from.name}</Text>
+          <Text style={s.sub}>🔵 {ride.to.name}</Text>
+          <Text style={s.sub}>{ride.category} · {ride.km} km · ~{ride.minutes} min</Text>
+          <View style={s.rowBtns}>
+            <TouchableOpacity style={[s.cta, { flex: 1, marginTop: 0 }]} onPress={() => p.onAction('accept')}>
+              <Text style={s.ctaTxt}>Aceitar</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.declineBtn} onPress={() => p.onAction('decline')}>
+              <Text style={s.declineTxt}>Recusar</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {ride && ride.status !== 'searching' && ride.status !== 'finished' && (
+        <View style={s.offerCard}>
+          <Text style={s.offerTitle}>{STATUS_LABEL[ride.status]}</Text>
+          <Text style={s.sub}>⚫ {ride.from.name}</Text>
+          <Text style={s.sub}>🔵 {ride.to.name}</Text>
+          <Text style={s.sub}>{ride.category} · {ride.km} km · {formatBRL(ride.price)}</Text>
+          {ride.status === 'accepted' && (
+            <TouchableOpacity style={s.cta} onPress={() => p.onAction('arrived')}>
+              <Text style={s.ctaTxt}>Cheguei ao local</Text>
+            </TouchableOpacity>
+          )}
+          {ride.status === 'arrived' && (
+            <TouchableOpacity style={s.cta} onPress={() => p.onAction('start')}>
+              <Text style={s.ctaTxt}>Iniciar viagem</Text>
+            </TouchableOpacity>
+          )}
+          {ride.status === 'in_trip' && (
+            <TouchableOpacity style={s.cta} onPress={() => p.onAction('finish')}>
+              <Text style={s.ctaTxt}>Finalizar corrida</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
+      {ride && ride.status === 'finished' && (
+        <View style={s.offerCard}>
+          <Text style={s.offerTitle}><Check size={18} color="#2563EB" /> Corrida finalizada</Text>
+          <Text style={s.sub}>Você ganhou {formatBRL(ride.price * 0.8)}. O passageiro está avaliando a viagem.</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
+const BLUE = '#2563EB';
+const BLACK = '#0F172A';
+
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#0B1220' },
-  content: { padding: 18, paddingBottom: 40, maxWidth: 640, width: '100%', alignSelf: 'center' },
-  logo: { color: '#FFD23F', fontSize: 34, fontWeight: '900' },
-  sub: { color: '#9FB3C8', marginBottom: 14 },
-  toggle: { flexDirection: 'row', gap: 8, marginBottom: 14 },
-  toggleBtn: { flex: 1, padding: 12, borderRadius: 12, backgroundColor: '#16233A', alignItems: 'center' },
-  toggleOn: { backgroundColor: '#FFD23F' },
-  toggleTxt: { color: '#0B1220', fontWeight: '800' },
-  map: { height: 220, borderRadius: 16, backgroundColor: '#12263F', marginBottom: 14, position: 'relative', overflow: 'hidden' },
-  pin: { position: 'absolute', marginLeft: -6, marginTop: -6 },
-  car: { position: 'absolute', fontSize: 26, marginLeft: -13, marginTop: -13 },
-  mapLabel: { position: 'absolute', bottom: 8, left: 10, color: '#7E97B3', fontSize: 11 },
-  h: { color: '#FFFFFF', fontSize: 17, fontWeight: '800', marginTop: 14, marginBottom: 8 },
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  chip: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 999, backgroundColor: '#16233A' },
-  chipOn: { backgroundColor: '#1E7A46' },
-  chipTxt: { color: '#E8F1FA', fontSize: 13 },
-  card: { backgroundColor: '#16233A', borderRadius: 14, padding: 14, marginBottom: 10 },
-  cardOn: { borderWidth: 2, borderColor: '#FFD23F' },
-  cardTitle: { color: '#FFFFFF', fontWeight: '800', fontSize: 16 },
-  cardSub: { color: '#9FB3C8', marginTop: 4 },
-  price: { color: '#FFD23F', fontWeight: '800', marginTop: 6 },
-  cta: { backgroundColor: '#FFD23F', borderRadius: 14, padding: 16, alignItems: 'center', marginTop: 14 },
-  ctaTxt: { color: '#0B1220', fontWeight: '900', fontSize: 16 },
-  cancel: { padding: 12, alignItems: 'center' },
-  cancelTxt: { color: '#FF7A7A', fontWeight: '700' },
-  bar: { height: 8, borderRadius: 999, backgroundColor: '#0B1220', marginVertical: 12, overflow: 'hidden' },
-  barFill: { height: 8, backgroundColor: '#2ECC71' },
-  footer: { color: '#62798F', fontSize: 12, marginTop: 22, lineHeight: 17 },
-  input: { backgroundColor: '#16233A', color: '#FFFFFF', borderRadius: 12, padding: 14, marginTop: 8 },
+  root: { flex: 1, backgroundColor: '#F8FAFC' },
+  mapWrap: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
+  header: {
+    position: 'absolute', top: 0, left: 0, right: 0,
+    backgroundColor: BLACK, paddingTop: Platform.OS === 'web' ? 14 : 44,
+    paddingBottom: 12, paddingHorizontal: 16,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    maxWidth: 720, width: '100%', alignSelf: 'center',
+    borderBottomLeftRadius: 18, borderBottomRightRadius: 18,
+  },
+  logo: { color: '#FFFFFF', fontSize: 26, fontWeight: '900', letterSpacing: 0.5 },
+  selector: { flexDirection: 'row', backgroundColor: '#1E293B', borderRadius: 999, padding: 4, gap: 4 },
+  selBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999 },
+  selOn: { backgroundColor: '#FFFFFF' },
+  selTxt: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  selTxtOn: { color: BLACK },
+  sheet: {
+    position: 'absolute', left: 0, right: 0, bottom: 0,
+    backgroundColor: '#FFFFFF', borderTopLeftRadius: 24, borderTopRightRadius: 24,
+    paddingHorizontal: 18, paddingTop: 10, paddingBottom: 18,
+    maxHeight: '68%', maxWidth: 720, width: '100%', alignSelf: 'center',
+    shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 16, elevation: 12,
+  },
+  handle: { width: 44, height: 5, borderRadius: 3, backgroundColor: '#CBD5E1', alignSelf: 'center', marginBottom: 12 },
+  title: { color: BLACK, fontSize: 20, fontWeight: '900', marginBottom: 10 },
+  h: { color: BLACK, fontSize: 16, fontWeight: '800', marginTop: 14, marginBottom: 8 },
+  sub: { color: '#64748B', fontSize: 13, marginTop: 3, lineHeight: 18 },
+  hint: { color: '#475569', fontSize: 13, backgroundColor: '#EFF6FF', borderRadius: 12, padding: 12, marginTop: 10, lineHeight: 18 },
+  searchRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    backgroundColor: '#F1F5F9', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 4, marginBottom: 8,
+  },
+  dot: { width: 10, height: 10, borderRadius: 5 },
+  searchInput: { flex: 1, color: BLACK, fontSize: 15, paddingVertical: 12, outlineStyle: 'none' as any },
+  suggBox: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 14, marginBottom: 8, overflow: 'hidden' },
+  sugg: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 12, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' },
+  suggTxt: { color: BLACK, fontSize: 14, flex: 1 },
+  gpsBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 6 },
+  gpsTxt: { color: BLUE, fontWeight: '700', fontSize: 13 },
+  routeInfo: { flexDirection: 'row', alignItems: 'center', gap: 6, marginVertical: 8 },
+  routeTxt: { color: BLACK, fontWeight: '700', fontSize: 14 },
+  card: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    borderWidth: 1.5, borderColor: '#E2E8F0', borderRadius: 16, padding: 14, marginBottom: 10, backgroundColor: '#FFFFFF',
+  },
+  cardOn: { borderColor: BLUE, backgroundColor: '#EFF6FF' },
+  cardIcon: { width: 46, height: 46, borderRadius: 12, backgroundColor: '#F1F5F9', alignItems: 'center', justifyContent: 'center' },
+  cardTitle: { color: BLACK, fontWeight: '800', fontSize: 15 },
+  price: { color: BLACK, fontWeight: '900', fontSize: 16 },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  chip: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    paddingVertical: 8, paddingHorizontal: 12, borderRadius: 999, backgroundColor: '#F1F5F9',
+  },
+  chipOn: { backgroundColor: BLACK },
+  chipTxt: { color: BLACK, fontSize: 13, fontWeight: '600' },
+  cta: { backgroundColor: BLUE, borderRadius: 16, padding: 17, alignItems: 'center', marginTop: 14 },
+  ctaAlt: { backgroundColor: BLACK },
+  ctaTxt: { color: '#FFFFFF', fontWeight: '900', fontSize: 16 },
+  cancelBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, padding: 14 },
+  cancelTxt: { color: '#DC2626', fontWeight: '700' },
+  driverCard: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 10 },
+  avatar: { width: 58, height: 58, borderRadius: 29, backgroundColor: '#E2E8F0' },
+  plate: { backgroundColor: BLACK, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 },
+  plateTxt: { color: '#FFFFFF', fontWeight: '900', letterSpacing: 1 },
+  progressTrack: { height: 8, borderRadius: 999, backgroundColor: '#E2E8F0', marginVertical: 12, overflow: 'hidden' },
+  progressFill: { height: 8, backgroundColor: BLUE, borderRadius: 999 },
+  starsRow: { flexDirection: 'row', gap: 8, marginVertical: 8 },
+  histHead: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
+  histCard: { borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 14, padding: 12, marginBottom: 8 },
+  driverPanel: {
+    backgroundColor: '#000000', borderRadius: 18, padding: 18,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+  },
+  panelLabel: { color: '#94A3B8', fontSize: 12, fontWeight: '700', textTransform: 'uppercase' },
+  panelValue: { color: '#FFFFFF', fontSize: 30, fontWeight: '900', marginTop: 2 },
+  panelSub: { color: '#94A3B8', fontSize: 13, marginTop: 2 },
+  powerBtn: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingVertical: 12, paddingHorizontal: 18, borderRadius: 999 },
+  powerOn: { backgroundColor: '#16A34A' },
+  powerOff: { backgroundColor: '#334155' },
+  powerTxt: { color: '#FFFFFF', fontWeight: '900' },
+  offerCard: {
+    borderWidth: 2, borderColor: BLUE, backgroundColor: '#EFF6FF',
+    borderRadius: 18, padding: 16, marginTop: 14,
+  },
+  offerTitle: { color: BLACK, fontSize: 17, fontWeight: '900' },
+  offerPrice: { color: BLACK, fontSize: 24, fontWeight: '900', marginVertical: 6 },
+  rowBtns: { flexDirection: 'row', gap: 10, marginTop: 14, alignItems: 'stretch' },
+  declineBtn: { borderWidth: 1.5, borderColor: '#CBD5E1', borderRadius: 16, paddingHorizontal: 20, justifyContent: 'center', backgroundColor: '#FFFFFF' },
+  declineTxt: { color: BLACK, fontWeight: '800' },
+  footer: { color: '#94A3B8', fontSize: 11, marginTop: 18, lineHeight: 16 },
 });

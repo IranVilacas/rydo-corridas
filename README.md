@@ -1,14 +1,16 @@
 # 🚕 Rydo
 
-Aplicativo original de corridas (estilo Uber/99, sem copiar marca ou assets de terceiros), criado por **Iran Vilacas**. Roda em **Android, iOS e web** (Expo / React Native).
+Aplicativo original de corridas (estilo Uber/99, sem copiar marca ou assets de terceiros), criado por **Iran Vilacas**. Roda em **Android, iOS e web** (Expo / React Native), visual de app mobile nativo, paleta preto/branco/azul e bottom sheet sobre o mapa.
 
-## O que funciona neste protótipo
+## O que funciona
 
-- **Passageiro**: escolher origem e destino (locais de Rio das Ostras e Macaé), mapa ilustrativo com pinos, 3 categorias (Pop, Confort, Moto) com estimativa de preço, distância e tempo.
-- **Corrida simulada em tempo real**: busca de motorista → aceite → motorista a caminho → viagem com carrinho se movendo no mapa → chegada.
-- **Avaliação** com estrelas e **histórico** de corridas salvo no aparelho.
+- **Seletor de perfil no topo**: alterna Passageiro/Motorista com um clique, sem validação de e-mail/SMS (para testar o fluxo completo).
+- **Mapa real na web**: Leaflet + OpenStreetMap (tiles claros CARTO), rota em azul vibrante traçada pelo OSRM (grátis, sem chave de API paga), pins de origem/destino e carro do motorista se movendo. No Android/iOS, mapa ilustrativo com a mesma rota.
+- **Passageiro**: mapa em tela cheia, geolocalização real do aparelho, busca de origem/destino com sugestões do Nominatim (fallback: locais de Rio das Ostras/Macaé pré-cadastrados), distância (km) e tempo (min) automáticos da rota, categorias **Básico / Conforto / Moto** com preço dinâmico, botão **Solicitar Corrida** → "Procurando motorista..." → atualiza quando o motorista aceita.
+- **Corrida em andamento**: foto/nome do motorista, modelo e placa do carro, status em tempo real (Indo até você → Chegou → Em viagem → Finalizada), cancelar, avaliação por estrelas e histórico salvo.
+- **Motorista**: botão Online/Offline, painel superior preto com ganhos do dia e total de corridas, card flutuante de solicitação pendente (valor, distância, origem, destino) com Aceitar (azul)/Recusar, controles "Cheguei ao local" → "Iniciar viagem" → "Finalizar corrida".
+- **Estado persistente** (AsyncStorage/LocalStorage): a corrida criada no Modo Passageiro aparece em tempo real no Modo Motorista no mesmo aparelho, e sobrevive ao fechar o app.
 - **Pagamento simulado**: Pix, cartão ou dinheiro (nenhuma cobrança real).
-- **Modo motorista**: ficar online, receber chamadas simuladas, aceitar/recusar e ver ganhos do dia (80% do valor).
 
 ## Base real já construída
 
