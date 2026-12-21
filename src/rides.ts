@@ -1,5 +1,22 @@
 export type Place = { id: string; name: string; lat: number; lng: number };
-export type Category = { id: string; name: string; desc: string; base: number; perKm: number; etaMin: number; icon: string };
+export type Category = { id: string; name: string; desc: string; base: number; perKm: number; perMinute?: number; etaMin: number; icon: string };
+export type CategoryPricing = { base: number; perKm: number; perMinute: number };
+export type PricingConfig = { commissionPct: number; categories: Record<string, CategoryPricing> };
+export const DEFAULT_PRICING: PricingConfig = {
+  commissionPct: 20,
+  categories: {
+    basico: { base: 5.5, perKm: 1.9, perMinute: 0.25 },
+    conforto: { base: 8.0, perKm: 2.7, perMinute: 0.35 },
+    moto: { base: 4.0, perKm: 1.2, perMinute: 0.18 },
+  },
+};
+export function categoriesWithPricing(pricing: PricingConfig): Category[] {
+  return CATEGORIES.map((c) => ({ ...c, ...(pricing.categories[c.id] || {}) }));
+}
+export function splitFare(price: number, pricing: PricingConfig) {
+  const commission = Math.round(price * (pricing.commissionPct / 100) * 100) / 100;
+  return { commission, driverNet: Math.round((price - commission) * 100) / 100 };
+}
 
 // Locais reais (Rio das Ostras / Macaé - RJ): sugestões rápidas e fallback
 // quando a busca do Nominatim não responde.
@@ -48,13 +65,14 @@ export function distanceKm(a: Place, b: Place): number {
   return Math.max(0.8, Math.round(haversineKm(a, b) * 1.3 * 10) / 10);
 }
 
-export function priceFor(km: number, cat: Category): number {
-  return Math.round((cat.base + cat.perKm * km) * 100) / 100;
+export function priceFor(km: number, cat: Category, minutes = 0): number {
+  return Math.round((cat.base + cat.perKm * km + (cat.perMinute || 0) * minutes) * 100) / 100;
 }
 
 export function estimate(a: Place, b: Place, cat: Category): { km: number; price: number; minutes: number } {
   const km = distanceKm(a, b);
-  return { km, price: priceFor(km, cat), minutes: Math.max(3, Math.round(km * 2.4)) };
+  const minutes = Math.max(3, Math.round(km * 2.4));
+  return { km, price: priceFor(km, cat, minutes), minutes };
 }
 
 export function formatBRL(v: number): string {

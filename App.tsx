@@ -6,20 +6,27 @@ import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
 import {
-  Bike, Car, Check, Clock, CreditCard, History, MapPin, Navigation, Power, Star, User, X,
+  Bike, Car, Check, Clock, CreditCard, History, MapPin, Navigation, Power, ShieldCheck, Star, User, X,
 } from 'lucide-react-native';
 import MapView, { LatLng } from './src/MapView';
-import { PLACES, CATEGORIES, DRIVER, estimate, priceFor, formatBRL, Place, Category } from './src/rides';
+import {
+  PLACES, CATEGORIES, DEFAULT_PRICING, DRIVER, categoriesWithPricing, estimate, priceFor,
+  formatBRL, splitFare, Place, Category, PricingConfig,
+} from './src/rides';
+import Admin, { AdminDriver, LedgerRide, SEED_DRIVERS, SEED_RIDES } from './src/Admin';
 import { supabase, supabaseConfigured } from './src/supabase';
 
-type Mode = 'passenger' | 'driver';
+type Mode = 'passenger' | 'driver' | 'admin';
 type RideStatus = 'searching' | 'accepted' | 'arrived' | 'in_trip' | 'finished';
 type Ride = {
   id: string; from: Place; to: Place; category: string; price: number;
   km: number; minutes: number; status: RideStatus; pay: string; createdAt: string;
 };
 type HistoryItem = { id: string; from: string; to: string; category: string; price: number; rating: number; date: string };
-type Persisted = { ride: Ride | null; history: HistoryItem[]; earnings: number; driverTrips: number; online: boolean };
+type Persisted = {
+  ride: Ride | null; history: HistoryItem[]; earnings: number; driverTrips: number; online: boolean;
+  pricing?: PricingConfig; drivers?: AdminDriver[]; ledger?: LedgerRide[];
+};
 
 const PAYMENTS = ['Pix', 'Cartão •••• 4242', 'Dinheiro'];
 const STORE_KEY = 'rydo-state-v2';
@@ -44,6 +51,9 @@ export default function App() {
   const [earnings, setEarnings] = useState(0);
   const [driverTrips, setDriverTrips] = useState(0);
   const [online, setOnline] = useState(false);
+  const [pricing, setPricing] = useState<PricingConfig>(DEFAULT_PRICING);
+  const [drivers, setDrivers] = useState<AdminDriver[]>(SEED_DRIVERS);
+  const [ledger, setLedger] = useState<LedgerRide[]>(SEED_RIDES);
   const [stars, setStars] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [gpsMsg, setGpsMsg] = useState('');
@@ -58,6 +68,9 @@ export default function App() {
           const p: Persisted = JSON.parse(v);
           setRide(p.ride); setHistory(p.history || []);
           setEarnings(p.earnings || 0); setDriverTrips(p.driverTrips || 0); setOnline(!!p.online);
+          if (p.pricing) setPricing(p.pricing);
+          if (p.drivers?.length) setDrivers(p.drivers);
+          if (p.ledger?.length) setLedger(p.ledger);
         }
       })
       .catch(() => {})
@@ -66,9 +79,9 @@ export default function App() {
 
   useEffect(() => {
     if (!loaded) return;
-    const p: Persisted = { ride, history, earnings, driverTrips, online };
+    const p: Persisted = { ride, history, earnings, driverTrips, online, pricing, drivers, ledger };
     AsyncStorage.setItem(STORE_KEY, JSON.stringify(p)).catch(() => {});
-  }, [loaded, ride, history, earnings, driverTrips, online]);
+  }, [loaded, ride, history, earnings, driverTrips, online, pricing, drivers, ledger]);
 
   // ---- rota real via OSRM (grátis, sem chave); fallback estimativa ----
   const activeFrom = ride ? ride.from : from;
@@ -98,8 +111,10 @@ export default function App() {
     return () => { cancelled = true; };
   }, [activeFrom, activeTo]);
 
-  const km = routeInfo?.km ?? estimate(from, to, cat).km;
-  const minutes = routeInfo?.minutes ?? estimate(from, to, cat).minutes;
+  const categories = categoriesWithPricing(pricing);
+  const activeCat = categories.find((c) => c.id === cat.id) || categories[0];
+  const km = routeInfo?.km ?? estimate(from, to, activeCat).km;
+  const minutes = routeInfo?.minutes ?? estimate(from, to, activeCat).minutes;
 
   // ---- animação do carro no mapa conforme o status ----
   useEffect(() => {
@@ -136,25 +151,45 @@ export default function App() {
   }
 
   function requestRide() {
+    const id = String(Date.now());
+    const price = priceFor(km, activeCat, minutes);
     setRide({
-      id: String(Date.now()), from, to, category: cat.name,
-      price: priceFor(km, cat), km, minutes, status: 'searching', pay,
+      id, from, to, category: activeCat.name,
+      price, km, minutes, status: 'searching', pay,
       createdAt: new Date().toISOString(),
     });
+    setLedger((l) => [{
+      id, passenger: 'Você (passageiro)', driver: DRIVER.name,
+      from: from.name, to: to.name, category: activeCat.name,
+      price, km, minutes, status: 'searching', date: new Date().toLocaleString('pt-BR'),
+    }, ...l]);
     setStars(0);
   }
 
-  function cancelRide() { setRide(null); }
+  function setLedgerStatus(id: string, status: LedgerRide['status']) {
+    setLedger((l) => l.map((r) => (r.id === id ? { ...r, status } : r)));
+  }
+
+  function cancelRide() {
+    if (ride) setLedgerStatus(ride.id, 'cancelled');
+    setRide(null);
+  }
+
+  function setOnlineSync(v: boolean) {
+    setOnline(v);
+    setDrivers((ds) => ds.map((d) => (d.id === 'carlos' ? { ...d, online: v && d.status === 'approved' } : d)));
+  }
 
   function driverAction(action: 'accept' | 'decline' | 'arrived' | 'start' | 'finish') {
     if (!ride) return;
-    if (action === 'decline') { setRide(null); return; }
-    if (action === 'accept') setRide({ ...ride, status: 'accepted' });
-    if (action === 'arrived') setRide({ ...ride, status: 'arrived' });
-    if (action === 'start') setRide({ ...ride, status: 'in_trip' });
+    if (action === 'decline') { setLedgerStatus(ride.id, 'cancelled'); setRide(null); return; }
+    if (action === 'accept') { setRide({ ...ride, status: 'accepted' }); setLedgerStatus(ride.id, 'accepted'); }
+    if (action === 'arrived') { setRide({ ...ride, status: 'arrived' }); setLedgerStatus(ride.id, 'arrived'); }
+    if (action === 'start') { setRide({ ...ride, status: 'in_trip' }); setLedgerStatus(ride.id, 'in_trip'); }
     if (action === 'finish') {
       setRide({ ...ride, status: 'finished' });
-      setEarnings((e) => Math.round((e + ride.price * 0.8) * 100) / 100);
+      setLedgerStatus(ride.id, 'finished');
+      setEarnings((e) => Math.round((e + splitFare(ride.price, pricing).driverNet) * 100) / 100);
       setDriverTrips((n) => n + 1);
     }
   }
@@ -171,12 +206,14 @@ export default function App() {
   return (
     <View style={s.root}>
       <StatusBar style="light" />
-      <View style={s.mapWrap}>
-        <MapView from={activeFrom} to={activeTo} route={route} car={carPos} />
-      </View>
+      {mode !== 'admin' && (
+        <View style={s.mapWrap}>
+          <MapView from={activeFrom} to={activeTo} route={route} car={carPos} />
+        </View>
+      )}
 
       {/* Cabeçalho preto + seletor de perfil */}
-      <View style={s.header}>
+      <View style={[s.header, mode === 'admin' && s.headerAdmin]}>
         <Text style={s.logo}>Rydo</Text>
         <View style={s.selector}>
           <TouchableOpacity style={[s.selBtn, mode === 'passenger' && s.selOn]} onPress={() => setMode('passenger')}>
@@ -187,17 +224,25 @@ export default function App() {
             <Car size={16} color={mode === 'driver' ? '#0F172A' : '#FFFFFF'} />
             <Text style={[s.selTxt, mode === 'driver' && s.selTxtOn]}>Motorista</Text>
           </TouchableOpacity>
+          <TouchableOpacity style={[s.selBtn, mode === 'admin' && s.selOn]} onPress={() => setMode('admin')}>
+            <ShieldCheck size={16} color={mode === 'admin' ? '#0F172A' : '#FFFFFF'} />
+            <Text style={[s.selTxt, mode === 'admin' && s.selTxtOn]}>Admin</Text>
+          </TouchableOpacity>
         </View>
       </View>
 
-      {/* Bottom sheet */}
+      {mode === 'admin' ? (
+        <View style={s.adminWrap}>
+          <Admin pricing={pricing} onPricing={setPricing} drivers={drivers} onDrivers={setDrivers} rides={ledger} />
+        </View>
+      ) : (
       <View style={s.sheet}>
         <View style={s.handle} />
         <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
           {mode === 'passenger' ? (
             <Passenger
               from={from} to={to} setFrom={setFrom} setTo={setTo}
-              cat={cat} setCat={setCat} km={km} minutes={minutes}
+              cat={activeCat} setCat={setCat} categories={categories} km={km} minutes={minutes}
               pay={pay} setPay={setPay} ride={ride}
               onRequest={requestRide} onCancel={cancelRide}
               stars={stars} setStars={setStars} onFinishRating={finishRating}
@@ -206,7 +251,7 @@ export default function App() {
             />
           ) : (
             <Driver
-              online={online} setOnline={setOnline}
+              online={online} setOnline={setOnlineSync} pricing={pricing}
               earnings={earnings} trips={driverTrips}
               ride={ride} onAction={driverAction}
             />
@@ -218,6 +263,7 @@ export default function App() {
           </Text>
         </ScrollView>
       </View>
+      )}
     </View>
   );
 }
@@ -292,7 +338,7 @@ function Passenger(p: any) {
         <Clock size={15} color="#2563EB" />
         <Text style={s.routeTxt}>{p.km} km · ~{p.minutes} min de viagem</Text>
       </View>
-      {CATEGORIES.map((c) => (
+      {(p.categories || CATEGORIES).map((c: Category) => (
         <TouchableOpacity key={c.id} style={[s.card, p.cat.id === c.id && s.cardOn]} onPress={() => p.setCat(c)}>
           <View style={s.cardIcon}>
             {c.id === 'moto' ? <Bike size={24} color="#0F172A" /> : <Car size={24} color="#0F172A" />}
@@ -301,7 +347,7 @@ function Passenger(p: any) {
             <Text style={s.cardTitle}>{c.name} · chega em ~{c.etaMin} min</Text>
             <Text style={s.sub}>{c.desc}</Text>
           </View>
-          <Text style={s.price}>{formatBRL(priceFor(p.km, c))}</Text>
+          <Text style={s.price}>{formatBRL(priceFor(p.km, c, p.minutes))}</Text>
         </TouchableOpacity>
       ))}
       <View style={s.chips}>
@@ -313,7 +359,7 @@ function Passenger(p: any) {
         ))}
       </View>
       <TouchableOpacity style={s.cta} onPress={p.onRequest}>
-        <Text style={s.ctaTxt}>Solicitar Corrida · {formatBRL(priceFor(p.km, p.cat))}</Text>
+        <Text style={s.ctaTxt}>Solicitar Corrida · {formatBRL(priceFor(p.km, p.cat, p.minutes))}</Text>
       </TouchableOpacity>
       {p.history.length > 0 && (
         <>
@@ -418,7 +464,7 @@ function Driver(p: any) {
       {p.online && ride && ride.status === 'searching' && (
         <View style={s.offerCard}>
           <Text style={s.offerTitle}>🔔 Nova solicitação de corrida</Text>
-          <Text style={s.offerPrice}>{formatBRL(ride.price * 0.8)} <Text style={s.sub}>para você (80% de {formatBRL(ride.price)})</Text></Text>
+          <Text style={s.offerPrice}>{formatBRL(splitFare(ride.price, p.pricing).driverNet)} <Text style={s.sub}>para você ({100 - p.pricing.commissionPct}% de {formatBRL(ride.price)})</Text></Text>
           <Text style={s.sub}>⚫ {ride.from.name}</Text>
           <Text style={s.sub}>🔵 {ride.to.name}</Text>
           <Text style={s.sub}>{ride.category} · {ride.km} km · ~{ride.minutes} min</Text>
@@ -460,7 +506,7 @@ function Driver(p: any) {
       {ride && ride.status === 'finished' && (
         <View style={s.offerCard}>
           <Text style={s.offerTitle}><Check size={18} color="#2563EB" /> Corrida finalizada</Text>
-          <Text style={s.sub}>Você ganhou {formatBRL(ride.price * 0.8)}. O passageiro está avaliando a viagem.</Text>
+          <Text style={s.sub}>Você ganhou {formatBRL(splitFare(ride.price, p.pricing).driverNet)}. O passageiro está avaliando a viagem.</Text>
         </View>
       )}
     </View>
@@ -481,9 +527,11 @@ const s = StyleSheet.create({
     maxWidth: 720, width: '100%', alignSelf: 'center',
     borderBottomLeftRadius: 18, borderBottomRightRadius: 18,
   },
-  logo: { color: '#FFFFFF', fontSize: 26, fontWeight: '900', letterSpacing: 0.5 },
+  logo: { color: '#FFFFFF', fontSize: 24, fontWeight: '900', letterSpacing: 0.5 },
+  headerAdmin: { maxWidth: '100%' as any, borderBottomLeftRadius: 0, borderBottomRightRadius: 0, position: 'relative' as any },
+  adminWrap: { flex: 1 },
   selector: { flexDirection: 'row', backgroundColor: '#1E293B', borderRadius: 999, padding: 4, gap: 4 },
-  selBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999 },
+  selBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 8, paddingHorizontal: 11, borderRadius: 999 },
   selOn: { backgroundColor: '#FFFFFF' },
   selTxt: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
   selTxtOn: { color: BLACK },

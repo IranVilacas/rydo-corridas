@@ -1,1 +1,34 @@
-{"expo":{"android":{"adaptiveIcon":{"backgroundColor":"#0F172A","foregroundImage":"./assets/adaptive-icon.png"},"package":"br.com.iranvilacas.rydo"},"icon":"./assets/icon.png","ios":{"bundleIdentifier":"br.com.iranvilacas.rydo","supportsTablet":true},"name":"Rydo","orientation":"portrait","scheme":"rydo","slug":"rydo-corridas","splash":{"backgroundColor":"#0F172A","image":"./assets/splash.png","resizeMode":"contain"},"userInterfaceStyle":"light","version":"1.0.0","web":{"bundler":"metro","favicon":"./assets/favicon.png"}}}
+{
+  "expo": {
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0F172A",
+        "foregroundImage": "./assets/adaptive-icon.png"
+      },
+      "package": "br.com.iranvilacas.rydo"
+    },
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "br.com.iranvilacas.rydo",
+      "supportsTablet": true
+    },
+    "name": "Rydo",
+    "orientation": "portrait",
+    "scheme": "rydo",
+    "slug": "rydo-corridas",
+    "splash": {
+      "backgroundColor": "#0F172A",
+      "image": "./assets/splash.png",
+      "resizeMode": "contain"
+    },
+    "userInterfaceStyle": "light",
+    "version": "1.0.0",
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
+    },
+    "experiments": {
+      "baseUrl": "/rydo-corridas"
+    }
+  }
+}
